@@ -1,0 +1,64 @@
+[package]
+name = "duplicacy-gui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "A calm, modern COSMIC GUI wrapper for the Duplicacy backup CLI"
+authors = ["jptr"]
+default-run = "duplicacy-gui"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dirs = "6"
+i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
+i18n-embed-fl = "0.10"
+open = "5.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rust-embed = "8.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.49", features = [
+    "rt-multi-thread",
+    "macros",
+    "time",
+    "sync",
+    "process",
+    "fs",
+    "io-util",
+] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+default-features = false
+features = ["about", "multi-window", "tokio", "winit", "wgpu"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.12", default-features = false, features = ["tokio"] }
+ksni = "0.3"
+notify-rust = "4"
+
+[target.'cfg(target_os = "linux")'.dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+default-features = false
+features = [
+    "about",
+    "multi-window",
+    "tokio",
+    "winit",
+    "wgpu",
+    "wayland",
+    "x11",
+    "xdg-portal",
+    "single-instance",
+]
+
+[target.'cfg(not(target_os = "linux"))'.dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic.git"
+default-features = false
+features = ["about", "multi-window", "tokio", "winit", "wgpu", "rfd"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

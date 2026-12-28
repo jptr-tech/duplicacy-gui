@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Duplicacy GUI
+Comment=A calm, modern COSMIC GUI wrapper for the Duplicacy backup CLI
+Type=Application
+Icon=tech.jptr.duplicacy-gui
+Exec=duplicacy-gui %U
+Terminal=false
+StartupNotify=true
+StartupWMClass=tech.jptr.duplicacy-gui
+Categories=Utility;Archiving;
+Keywords=backup;duplicacy;cosmic;restore;storj;s3;

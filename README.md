@@ -1,0 +1,104 @@
+# Duplicacy GUI
+
+A calm, modern COSMIC desktop front-end for the [Duplicacy](https://duplicacy.com/) backup CLI.
+
+Duplicacy GUI is a transparent wrapper around the real `duplicacy` binary: every operation
+shows the exact command it runs and streams the CLI's output in the Activity panel, and
+nothing is hidden from you.
+
+## Features
+
+- **Friendly onboarding** — connect a store first, and if the store already contains
+  Duplicacy backups you are prompted to import them as tasks.
+- **Stores** — local disks, SFTP, Amazon S3, S3-compatible storage, Wasabi, Backblaze B2,
+  Storj, WebDAV, Samba, Dropbox, Google Drive, OneDrive, or any custom Duplicacy URL.
+- **Tasks** — choose a folder to back up to a store, with optional snapshot tag, thread
+  count, content-hash change detection, chunk size, and zstd compression.
+- **Schedules** — automatic backups with optional pruning (retention policies) and
+  integrity checks, while the app runs in the background.
+- **Restore** — browse snapshots and files, pick individual files or restore everything,
+  choose the destination, and control overwrite/delete/ownership behaviour.
+- **Tray status indicator** — a live StatusNotifier icon (idle / working / error) with
+  a menu to open the app, run a backup now, and quit.
+- **Start on login** — prompted after onboarding; uses the Background portal inside
+  Flatpak and XDG autostart elsewhere. macOS LaunchAgent and Windows Run key support is
+  included too.
+- **Transparency** — a persistent activity log (`~/.local/share/duplicacy-gui/logs/activity.log`,
+  or inside the Flatpak sandbox) records commands (with credentials redacted) and output.
+- **COSMIC theming** — built with libcosmic, uses the COSMIC design language and icons.
+  The app icon is a re-creation of the Duplicacy cube in a pastel-outlined COSMIC style
+  (SVG and PNG).
+
+## The Duplicacy CLI
+
+Duplicacy GUI does **not** bundle or redistribute the Duplicacy CLI. On first run it looks for:
+
+1. A path set in **Settings → Duplicacy CLI → Use a specific binary**
+2. Its own managed copy in the app data directory (`~/.local/share/duplicacy-gui/bin/duplicacy`,
+   or the Flatpak sandbox equivalent)
+3. `duplicacy` on `PATH`
+
+If none is found, the welcome screen (and Settings) can download the latest official
+release for your platform from [GitHub](https://github.com/gilbertchen/duplicacy/releases)
+into the managed location. Duplicacy has its own license (free for personal use); see
+[duplicacy.com](https://duplicacy.com/).
+
+## Building and running
+
+Dependencies: Rust (edition 2024, tested with 1.101), `just`, and for Flatpak:
+`flatpak-builder` plus `org.freedesktop.Sdk//25.08`,
+`org.freedesktop.Sdk.Extension.rust-stable//25.08`, and `com.system76.Cosmic.BaseApp//stable`.
+
+```sh
+# Run the app with the debug cargo profile
+just run
+
+# Build and install the Flatpak, then launch it
+just flatpak
+
+# Other recipes
+just build-debug
+just build-release
+just check
+just flatpak-cargo-sources   # regenerate flatpak/cargo-sources.json from Cargo.lock
+just flatpak-bundle          # create dist/tech.jptr.duplicacy-gui.flatpak
+just install-local           # install binary + desktop/icons into ~/.local
+```
+
+`flatpak/cargo-sources.json` is generated on demand by `just flatpak` if missing or older
+than `Cargo.lock`.
+
+## Flatpak notes
+
+- The Flatpak uses the COSMIC BaseApp and ships the CosmicTheme frosted defaults so
+  transparency and theme modes resolve inside the sandbox.
+- It requests `--filesystem=host` because a backup tool must be able to read the folders
+  you choose and write `.duplicacy` metadata next to them, wherever they live.
+- The CLI downloaded at runtime lives inside the app's sandbox data directory. Repos,
+  schedules, and settings also live inside the sandbox (`~/.var/app/tech.jptr.duplicacy-gui/`).
+- Start on login uses the XDG Background portal.
+
+## Where data lives (non-Flatpak)
+
+- App configuration (cosmic-config): `~/.config/cosmic/tech.jptr.duplicacy-gui/v1/`
+- Credentials: `~/.config/duplicacy-gui/secrets.json` (file mode 0600; never written into
+  your repositories — passed to the CLI through `DUPLICACY_*` environment variables)
+- Managed CLI: `~/.local/share/duplicacy-gui/bin/duplicacy`
+- Activity log: `~/.local/share/duplicacy-gui/logs/activity.log`
+
+Each task's repository gets a normal `.duplicacy/` directory, so the same folder can still
+be used with the `duplicacy` CLI directly. Tasks with an existing `.duplicacy` configuration
+for the same storage URL and backup ID are adopted without running `init`.
+
+## Project layout
+
+- `src/app.rs` — application model, messages, update logic, jobs, restore/task/schedule flows
+- `src/cli.rs` — CLI resolution, GitHub release download, command execution and output parsing
+- `src/runtime.rs` — active job, queue, and transparent activity log
+- `src/config.rs` — cosmic-config schema, env-var mapping, schedule time calculations
+- `src/secrets.rs` — 0600 credential store
+- `src/store_form.rs`, `src/forms.rs`, `src/views.rs`, `src/welcome.rs` — UI
+- `src/tray.rs` — StatusNotifier tray indicator (`ksni`)
+- `src/autostart.rs` — Background portal / XDG autostart / LaunchAgent / registry
+- `resources/` — icons (SVG + PNG, symbolic tray icons), desktop entry, AppStream metadata
+- `flatpak/` — Flatpak manifest, generated Cargo sources, CosmicTheme defaults

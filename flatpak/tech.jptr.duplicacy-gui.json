@@ -1,0 +1,72 @@
+{
+  "app-id": "tech.jptr.duplicacy-gui",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "25.08",
+  "base": "com.system76.Cosmic.BaseApp",
+  "base-version": "stable",
+  "sdk": "org.freedesktop.Sdk",
+  "command": "duplicacy-gui",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
+  "finish-args": [
+    "--share=ipc",
+    "--share=network",
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--device=dri",
+    "--filesystem=host",
+    "--filesystem=xdg-config/cosmic:ro",
+    "--talk-name=org.kde.StatusNotifierWatcher",
+    "--talk-name=org.freedesktop.Notifications",
+    "--talk-name=com.system76.CosmicSettingsDaemon",
+    "--talk-name=com.system76.CosmicSettingsDaemon.*"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin",
+    "env": {
+      "CARGO_HOME": "/run/build/duplicacy-gui/cargo",
+      "CARGO_NET_OFFLINE": "true"
+    }
+  },
+  "modules": [
+    {
+      "name": "duplicacy-gui",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cargo build --release --locked --offline",
+        "install -Dm0755 target/release/duplicacy-gui /app/bin/duplicacy-gui",
+        "install -Dm0644 resources/app.desktop /app/share/applications/tech.jptr.duplicacy-gui.desktop",
+        "install -Dm0644 resources/app.metainfo.xml /app/share/metainfo/tech.jptr.duplicacy-gui.metainfo.xml",
+        "install -Dm0644 resources/icons/hicolor/scalable/apps/tech.jptr.duplicacy-gui.svg /app/share/icons/hicolor/scalable/apps/tech.jptr.duplicacy-gui.svg",
+        "install -Dm0644 resources/icons/hicolor/512x512/apps/tech.jptr.duplicacy-gui.png /app/share/icons/hicolor/512x512/apps/tech.jptr.duplicacy-gui.png",
+        "install -Dm0644 resources/icons/hicolor/256x256/apps/tech.jptr.duplicacy-gui.png /app/share/icons/hicolor/256x256/apps/tech.jptr.duplicacy-gui.png",
+        "install -Dm0644 resources/icons/hicolor/symbolic/apps/tech.jptr.duplicacy-gui-symbolic.svg /app/share/icons/hicolor/symbolic/apps/tech.jptr.duplicacy-gui-symbolic.svg",
+        "install -Dm0644 resources/icons/hicolor/symbolic/apps/tech.jptr.duplicacy-gui-syncing-symbolic.svg /app/share/icons/hicolor/symbolic/apps/tech.jptr.duplicacy-gui-syncing-symbolic.svg",
+        "install -Dm0644 resources/icons/hicolor/symbolic/apps/tech.jptr.duplicacy-gui-error-symbolic.svg /app/share/icons/hicolor/symbolic/apps/tech.jptr.duplicacy-gui-error-symbolic.svg",
+        "install -d /app/share/cosmic",
+        "cp -a cosmic-defaults/. /app/share/cosmic/"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "..",
+          "skip": [
+            ".cargo",
+            ".git",
+            ".flatpak-builder",
+            "build-dir",
+            "dist",
+            "target",
+            "vendor",
+            "vendor.tar"
+          ]
+        },
+        "cargo-sources.json",
+        {
+          "type": "dir",
+          "path": "cosmic-defaults",
+          "dest": "cosmic-defaults"
+        }
+      ]
+    }
+  ]
+}

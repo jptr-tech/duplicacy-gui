@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>tech.jptr.duplicacy-gui</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Duplicacy GUI</name>
+  <summary>A calm, modern COSMIC GUI for the Duplicacy backup CLI</summary>
+  <description>
+    <p>
+      Duplicacy GUI is a transparent, modern wrapper around the Duplicacy command
+      line backup tool, designed for the COSMIC desktop.
+    </p>
+    <ul>
+      <li>Connect local disks, SFTP, S3, Backblaze B2, Storj, WebDAV, Samba, and more</li>
+      <li>Create backup tasks and import existing backups that are already in a store</li>
+      <li>Schedule backups, pruning, and integrity checks</li>
+      <li>Browse snapshots and restore whole backups or individual files</li>
+      <li>Every CLI command and its output is visible in the Activity panel</li>
+      <li>Runs quietly in the tray with a live status indicator</li>
+    </ul>
+    <p>
+      The Duplicacy CLI is not bundled with this application; it can be downloaded
+      from GitHub or an existing installation can be used.
+    </p>
+  </description>
+  <launchable type="desktop-id">tech.jptr.duplicacy-gui.desktop</launchable>
+  <url type="homepage">https://duplicacy.com/</url>
+  <developer id="tech.jptr">
+    <name>jptr</name>
+  </developer>
+  <provides>
+    <id>com.system76.CosmicApplication</id>
+    <binaries>
+      <binary>duplicacy-gui</binary>
+    </binaries>
+  </provides>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <categories>
+    <category>COSMIC</category>
+    <category>Utility</category>
+  </categories>
+  <keywords>
+    <keyword>COSMIC</keyword>
+    <keyword>backup</keyword>
+    <keyword>duplicacy</keyword>
+  </keywords>
+  <content_rating type="oars-1.1" />
+</component>

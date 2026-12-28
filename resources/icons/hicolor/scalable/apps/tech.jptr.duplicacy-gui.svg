@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>Duplicacy GUI</title>
+  <defs>
+    <linearGradient id="topGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#8BF0A8"/>
+      <stop offset="0.5" stop-color="#4FD97A"/>
+      <stop offset="1" stop-color="#2FBE60"/>
+    </linearGradient>
+    <linearGradient id="leftGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#35C065"/>
+      <stop offset="1" stop-color="#17833F"/>
+    </linearGradient>
+    <linearGradient id="rightGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1E9A4C"/>
+      <stop offset="1" stop-color="#0D632F"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.45" r="0.55">
+      <stop offset="0" stop-color="#B9F5D0" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#B9F5D0" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <circle cx="64" cy="66" r="62" fill="url(#glow)"/>
+  <polygon points="64.0,14.0 112.0,40.0 112.0,92.0 64.0,118.0 16.0,92.0 16.0,40.0" fill="#0A3B20" stroke="#B9F5D0" stroke-width="6.5" stroke-linejoin="round"/>
+  <polygon points="64.0,16.1 84.2,27.0 64.0,37.9 43.8,27.0" fill="url(#topGrad)" stroke="url(#topGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="88.0,29.1 108.2,40.0 88.0,50.9 67.8,40.0" fill="url(#topGrad)" stroke="url(#topGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="40.0,29.1 60.2,40.0 40.0,50.9 19.8,40.0" fill="url(#topGrad)" stroke="url(#topGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="64.0,42.1 84.2,53.0 64.0,63.9 43.8,53.0" fill="url(#topGrad)" stroke="url(#topGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="17.9,43.1 38.1,54.0 38.1,75.9 17.9,65.0" fill="url(#leftGrad)" stroke="url(#leftGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="41.9,56.1 62.1,67.0 62.1,88.9 41.9,78.0" fill="url(#leftGrad)" stroke="url(#leftGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="17.9,69.1 38.1,80.0 38.1,101.9 17.9,91.0" fill="url(#leftGrad)" stroke="url(#leftGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="41.9,82.1 62.1,93.0 62.1,114.9 41.9,104.0" fill="url(#leftGrad)" stroke="url(#leftGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="65.9,67.0 86.1,56.1 86.1,78.0 65.9,88.9" fill="url(#rightGrad)" stroke="url(#rightGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="89.9,54.0 110.1,43.1 110.1,65.0 89.9,75.9" fill="url(#rightGrad)" stroke="url(#rightGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="65.9,93.0 86.1,82.1 86.1,104.0 65.9,114.9" fill="url(#rightGrad)" stroke="url(#rightGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <polygon points="89.9,80.0 110.1,69.1 110.1,91.0 89.9,101.9" fill="url(#rightGrad)" stroke="url(#rightGrad)" stroke-width="4.5" stroke-linejoin="round"/>
+  <ellipse cx="37.0" cy="37.2" rx="4.0" ry="2.0" fill="#FFFFFF" opacity="0.26" transform="rotate(-28 37.0 37.2)"/>
+  <ellipse cx="61.0" cy="50.2" rx="4.0" ry="2.0" fill="#FFFFFF" opacity="0.26" transform="rotate(-28 61.0 50.2)"/>
+</svg>

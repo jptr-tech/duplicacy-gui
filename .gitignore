@@ -1,0 +1,9 @@
+/target/
+/.flatpak-builder/
+/build-dir/
+/dist/
+/.cargo/
+/flatpak/cargo-sources.json
+**/*.rs.bk
+*.pdb
+**/.DS_Store
