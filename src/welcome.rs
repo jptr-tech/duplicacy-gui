@@ -102,17 +102,20 @@ pub fn view(app: &AppModel) -> Element<'_, Message> {
                         )
                         .push(widget::text::body(status).width(Length::Fill)),
                 );
-                cli_card = cli_card.push(widget::text::caption(format!(
-                    "{} — {}",
-                    resolved.path.display(),
-                    resolved.source.label()
-                )));
+                cli_card = cli_card.push(
+                    widget::selectable_text::caption(format!(
+                        "{} — {}",
+                        resolved.path.display(),
+                        resolved.source.label()
+                    ))
+                    .width(Length::Fill),
+                );
             } else {
                 cli_card = cli_card
                     .push(widget::text::title3(fl!("welcome-cli-missing-title")))
                     .push(widget::text::body(fl!("welcome-cli-missing-body")));
                 if let Some(error) = &app.cli_download_error {
-                    cli_card = cli_card.push(widget::warning(error.as_str()));
+                    cli_card = cli_card.push(crate::views::error_box(error.as_str()));
                 }
                 let mut cli_actions = widget::row::with_capacity(3)
                     .spacing(10)

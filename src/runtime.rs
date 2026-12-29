@@ -57,7 +57,6 @@ impl LogKind {
 #[derive(Clone, Debug)]
 pub struct LogEntry {
     pub at: String,
-    pub kind: LogKind,
     pub text: String,
 }
 
@@ -96,7 +95,6 @@ pub fn log_line(rt: &Arc<Mutex<Runtime>>, kind: LogKind, text: impl Into<String>
     if let Ok(mut runtime) = rt.lock() {
         runtime.log.push(LogEntry {
             at,
-            kind,
             text: text.clone(),
         });
         if runtime.log.len() > 5000 {
@@ -111,6 +109,9 @@ pub fn log_line(rt: &Arc<Mutex<Runtime>>, kind: LogKind, text: impl Into<String>
         kind.label(),
         text
     ));
+    if kind == LogKind::Error {
+        eprintln!("duplicacy-gui: {text}");
+    }
 }
 
 /// Run a read-only or setup command with full logging (command, env names,

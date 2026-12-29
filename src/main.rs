@@ -2,6 +2,7 @@ mod app;
 mod autostart;
 mod cli;
 mod config;
+mod filters;
 mod forms;
 mod i18n;
 mod restore;

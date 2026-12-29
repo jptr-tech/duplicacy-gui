@@ -4,6 +4,7 @@
 use crate::config::{Store, slug_storage_name};
 use crate::fl;
 use crate::secrets::StoreSecrets;
+use crate::views::error_box;
 use cosmic::Element;
 use cosmic::iced::Length;
 use cosmic::widget;
@@ -454,10 +455,27 @@ impl StoreForm {
         snapshot_ids: Vec<String>,
     ) {
         let home = dirs::home_dir().unwrap_or_default();
+        let home_entries = std::fs::read_to_string(home.join(".duplicacy").join("preferences"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value.as_array().cloned())
+            .unwrap_or_default();
         let mut destinations = BTreeMap::new();
         for id in &snapshot_ids {
-            let folder = home.join("Duplicacy").join(safe_folder_name(id));
-            destinations.insert(id.clone(), folder.display().to_string());
+            let home_matches = !home.as_os_str().is_empty()
+                && home_entries.iter().any(|entry| {
+                    let id_matches = entry["id"].as_str() == Some(id.as_str());
+                    let name_matches =
+                        entry["name"].as_str() == Some(candidate.store.storage_name.as_str());
+                    let url_matches = entry["storage"].as_str() == Some(candidate.store.url.as_str());
+                    id_matches && (name_matches || url_matches)
+                });
+            let destination = if home_matches {
+                home.clone()
+            } else {
+                home.join("Duplicacy").join(safe_folder_name(id))
+            };
+            destinations.insert(id.clone(), destination.display().to_string());
         }
         self.step = StoreFormStep::Import {
             candidate,
@@ -659,6 +677,10 @@ fn view_details(form: &StoreForm) -> Element<'_, StoreFormMessage> {
         content = content.push(field(cred_field.label, input, None));
     }
 
+    if form.provider == Provider::Sftp {
+        content = content.push(widget::text::caption(fl!("store-sftp-hint")));
+    }
+
     if editing {
         content = content.push(widget::text::caption(fl!("store-edit-password-note")));
     }
@@ -706,7 +728,7 @@ fn view_details(form: &StoreForm) -> Element<'_, StoreFormMessage> {
     }
 
     if let Some(error) = &form.error {
-        content = content.push(widget::warning(error.as_str()));
+        content = content.push(error_box(error.as_str()));
     }
 
     if binding_is_import(form) {
@@ -803,6 +825,11 @@ fn view_import<'a>(
                     widget::button::standard(fl!("browse")).on_press(
                         StoreFormMessage::ImportBrowse(id.clone()),
                     ),
+                )
+                .push(
+                    widget::button::text(fl!("store-import-use-home")).on_press(
+                        StoreFormMessage::ImportUseHome(id.clone()),
+                    ),
                 );
         }
         content = content.push(row);
@@ -811,7 +838,7 @@ fn view_import<'a>(
     content = content.push(widget::text::caption(fl!("store-import-note")));
 
     if let Some(error) = &form.error {
-        content = content.push(widget::warning(error.as_str()));
+        content = content.push(error_box(error.as_str()));
     }
 
     let actions = widget::row::with_capacity(3)
@@ -849,6 +876,7 @@ pub enum StoreFormMessage {
     ImportToggle(String),
     ImportDestination(String, String),
     ImportBrowse(String),
+    ImportUseHome(String),
     ImportConfirm,
     ImportSkip,
     ImportBack,

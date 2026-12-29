@@ -7,11 +7,11 @@ use crate::config::{
 };
 use crate::fl;
 use crate::restore::{LoadState, RestoreMessage};
-use crate::runtime::{self, LogKind};
+use crate::runtime;
 use crate::store_form::Provider;
 use cosmic::Element;
 use cosmic::iced::alignment::{Horizontal, Vertical};
-use cosmic::iced::{Alignment, Length};
+use cosmic::iced::{Alignment, Border, Length, widget::text_editor};
 use cosmic::widget;
 use std::sync::MutexGuard;
 
@@ -28,6 +28,48 @@ pub fn provider_icon(provider: Provider) -> &'static str {
         }
         Provider::Dropbox | Provider::GDrive | Provider::OneDrive => "folder-cloud-symbolic",
         Provider::Custom => "folder-remote-symbolic",
+    }
+}
+
+/// A warning-styled box whose text can be selected and copied.
+pub fn error_box<'a, Message: Clone + 'static>(
+    text: impl Into<std::borrow::Cow<'a, str>> + 'a,
+) -> Element<'a, Message> {
+    widget::container(
+        widget::selectable_text(text)
+            .width(Length::Fill)
+            .size(14),
+    )
+    .class(cosmic::theme::Container::custom(
+        cosmic::widget::warning_container,
+    ))
+    .padding(10)
+    .width(Length::Fill)
+    .into()
+}
+
+pub fn editor_style(theme: &cosmic::Theme, status: text_editor::Status) -> text_editor::Style {
+    use cosmic::{theme::TextInput, widget::text_input::StyleSheet};
+
+    let appearance = match status {
+        text_editor::Status::Active => theme.active(&TextInput::Default),
+        text_editor::Status::Hovered => theme.hovered(&TextInput::Default),
+        text_editor::Status::Focused { .. } => theme.focused(&TextInput::Default),
+        text_editor::Status::Disabled => theme.disabled(&TextInput::Default),
+    };
+
+    text_editor::Style {
+        background: appearance.background,
+        border: Border {
+            color: appearance.border_color,
+            width: appearance.border_width,
+            radius: appearance.border_radius,
+        },
+        value: appearance
+            .text_color
+            .unwrap_or_else(|| theme.current_container().on.into()),
+        placeholder: appearance.placeholder_color,
+        selection: appearance.selected_fill,
     }
 }
 
@@ -168,7 +210,10 @@ fn view_store_card<'a>(app: &'a AppModel, store: &'a Store) -> Element<'a, Messa
                         .spacing(2)
                         .width(Length::Fill)
                         .push(widget::text::title3(store.name.as_str()))
-                        .push(widget::text::caption(store.url.as_str())),
+                        .push(
+                            widget::selectable_text::caption(store.url.as_str())
+                                .width(Length::Fill),
+                        ),
                 )
                 .push(
                     widget::button::standard(fl!("edit"))
@@ -325,7 +370,7 @@ fn view_task_card<'a>(app: &'a AppModel, task: &'a Task) -> Element<'a, Message>
             widget::row::with_capacity(2)
                 .spacing(10)
                 .align_y(Alignment::Center)
-                .push(widget::warning(format!("Setup failed: {error}")))
+                .push(error_box(format!("Setup failed: {error}")))
                 .push(
                     widget::button::standard(fl!("task-retry-setup"))
                         .on_press(Message::RetryTaskSetup(task.id.clone())),
@@ -349,7 +394,7 @@ fn view_task_card<'a>(app: &'a AppModel, task: &'a Task) -> Element<'a, Message>
                     ))),
             );
         } else {
-            body = body.push(widget::warning(format!(
+            body = body.push(error_box(format!(
                 "Last backup failed {}: {}",
                 format_relative(result.finished_at),
                 result.summary
@@ -380,6 +425,12 @@ fn view_task_card<'a>(app: &'a AppModel, task: &'a Task) -> Element<'a, Message>
         prune_button.on_press(Message::PruneTask(task.id.clone()))
     } else {
         prune_button
+    });
+    let excludes_button = widget::button::standard(fl!("task-excludes"));
+    actions = actions.push(if ready {
+        excludes_button.on_press(Message::EditFilters(task.id.clone()))
+    } else {
+        excludes_button
     });
     actions = actions
         .push(widget::space::horizontal())
@@ -596,7 +647,7 @@ pub fn view_restore(app: &AppModel) -> Element<'_, Message> {
                     widget::row::with_capacity(2)
                         .spacing(8)
                         .align_y(Alignment::Center)
-                        .push(widget::warning(error.as_str()))
+                        .push(error_box(error.as_str()))
                         .push(
                             widget::button::standard(fl!("retry"))
                                 .on_press(Message::Restore(RestoreMessage::RefreshSnapshots)),
@@ -671,7 +722,7 @@ fn view_restore_files<'a>(app: &'a AppModel, _task: &'a Task) -> Element<'a, Mes
                 widget::row::with_capacity(2)
                     .spacing(8)
                     .align_y(Alignment::Center)
-                    .push(widget::warning(error.as_str()))
+                    .push(error_box(error.as_str()))
                     .push(
                         widget::button::standard(fl!("retry"))
                             .on_press(Message::Restore(RestoreMessage::RefreshSnapshots)),
@@ -804,7 +855,7 @@ fn view_restore_destination<'a>(app: &'a AppModel, task: &'a Task) -> Element<'a
     );
 
     if let Some(error) = &app.restore.error {
-        body = body.push(widget::warning(error.as_str()));
+        body = body.push(error_box(error.as_str()));
     }
 
     body = body.push(
@@ -878,7 +929,7 @@ pub fn view_settings(app: &AppModel) -> Element<'_, Message> {
             .control(download_controls),
     );
     if let Some(error) = &app.cli_download_error {
-        cli_section = cli_section.add(widget::warning(error.as_str()));
+        cli_section = cli_section.add(error_box(error.as_str()));
     }
     cli_section = cli_section.add(
         widget::settings::item::builder(fl!("settings-cli-path"))
@@ -962,6 +1013,14 @@ pub fn view_settings(app: &AppModel) -> Element<'_, Message> {
             ),
     );
     data = data.add(
+        widget::settings::item::builder(fl!("settings-host-keys"))
+            .description(fl!("settings-host-keys-description"))
+            .control(
+                widget::button::standard(fl!("settings-reset-host-keys"))
+                    .on_press(Message::ResetHostKeys),
+            ),
+    );
+    data = data.add(
         widget::settings::item::builder(fl!("settings-setup-wizard"))
             .description(fl!("settings-setup-wizard-description"))
             .control(
@@ -1028,12 +1087,9 @@ pub fn view_activity(app: &AppModel) -> Element<'_, Message> {
         column = column.push(widget::text::caption(fl!("activity-empty")));
     } else {
         for entry in runtime.log.iter().rev().take(500) {
-            let text: Element<_> = match entry.kind {
-                LogKind::Command => widget::text::monotext(format!("{}  {}", entry.at, entry.text)).into(),
-                LogKind::Error => widget::text::monotext(format!("{}  {}", entry.at, entry.text)).into(),
-                LogKind::Success => widget::text::monotext(format!("{}  {}", entry.at, entry.text)).into(),
-                _ => widget::text::caption(format!("{}  {}", entry.at, entry.text)).into(),
-            };
+            let text = widget::selectable_text::monotext(format!("{}  {}", entry.at, entry.text))
+                .size(12.0)
+                .width(Length::Fill);
             column = column.push(widget::container(text).width(Length::Fill));
         }
     }

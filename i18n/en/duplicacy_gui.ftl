@@ -61,11 +61,13 @@ store-removed-toast = Store removed
 store-remove-title = Remove store?
 store-in-use-toast = Remove the tasks that use this store before removing the store.
 store-import-title = Existing backups found
-store-import-description = This store already contains backups from Duplicacy. Import them as tasks so you can back up to them or restore from them.
-store-import-note = Importing only attaches the existing backup IDs to local folders. Nothing in the store is modified. A .duplicacy folder will be created in each chosen folder if needed.
+store-import-description = This store already contains backups from Duplicacy. Choose a local folder for each one: point it at the original folder (for example your home folder) to keep backing it up under the same backup ID, or keep the suggested new folder if you only want to restore from it.
+store-import-note = Duplicacy backups don't record the original folder path, so pick it manually. Importing only attaches the existing backup IDs to local folders; nothing in the store is modified. A matching .duplicacy folder is adopted, or a new one is created if needed.
 store-import-confirm = Import selected
 store-import-skip = Skip and continue
 store-import-choose-folder = Choose a folder for the imported backup
+store-import-use-home = Use home folder
+store-sftp-hint = Duplicacy connects to SFTP with its own SSH client, not OpenSSH. For Tailscale SSH leave the password and key fields empty. New host keys are trusted on first connection and remembered in Duplicacy's own known_hosts file; use Settings → Reset SFTP host keys if a server's key changes.
 
 # Tasks
 tasks-title = Tasks
@@ -96,6 +98,8 @@ task-no-backups = No backups yet
 task-backup-now = Back up now
 task-check = Check
 task-prune = Prune
+task-excludes = Excludes…
+task-setup-pending-toast = Finish setting up this task before editing exclusions.
 task-choose-folder = Choose the folder to back up
 task-remove-title = Remove task?
 task-removed-toast = Task removed
@@ -103,6 +107,28 @@ task-updated-toast = Task updated
 task-created-toast = Task created
 task-setup-failed = Task setup failed. Check the Activity log for details.
 task-store-missing = The store for this task no longer exists.
+
+# Excludes & filters
+filters-title = Excludes & filters
+filters-caption = Pick folders or files from the tree, or edit the patterns directly. Duplicacy reads .duplicacy/filters every time this task runs, so changes affect future backups (existing snapshots keep what they already contain).
+filters-tree-title = Backup folder
+filters-tree-loading = Loading folder…
+filters-tree-empty = This folder is empty
+filters-scanning-sizes = Calculating folder sizes…
+filters-calculating-total = Calculating backup size…
+filters-total-size = Total backup size: { $included } included · { $excluded } excluded ({ $total } on disk)
+filters-regex-preview-note = Regex patterns (e: or i:) are not counted in the size preview.
+filters-tree-empty-hint = Nothing here to exclude yet. Emptied folders like an imported backup can be pointed at the original folder with Edit on the task — excludes work before any backup has run.
+filters-patterns-title = Patterns
+filters-tree-exclude = Exclude
+filters-tree-excluded = Excluded
+filters-tree-excluded-pattern = By pattern
+filters-quick-add = Quick add:
+filters-save = Save filters
+filters-saved-toast = Excludes & filters saved
+filters-help = Click a folder or file to exclude or include it again, or use the Exclude button. - excludes and + includes; a trailing / matches folders only; * matches across folders; # starts a comment. The first matching rule wins, and an include-only list acts as a whitelist.
+filters-unspecified-warning = Some lines don't start with + or -. Duplicacy treats those as include patterns; prefix exclusions with - (for example -*.cache/).
+filters-whitelist-warning = There are no exclude patterns here, so Duplicacy treats this as an include-only whitelist and backs up only matching files. Add a - pattern, or keep the file empty to back everything up.
 
 # Prune
 prune-title = Prune snapshots
@@ -198,6 +224,13 @@ settings-secrets-file = Credentials file
 settings-open-folder = Open folder
 settings-activity-log = Activity log
 settings-open-log = Open log
+settings-host-keys = SFTP host keys
+settings-host-keys-description = Clear saved SSH host keys from Duplicacy GUI and all task repositories. New host keys are accepted on the next connection — useful after reinstalling a server or a Tailscale node.
+settings-reset-host-keys = Reset host keys
+settings-reset-host-keys-title = Reset SFTP host keys?
+settings-reset-host-keys-body = This deletes the known_hosts files that Duplicacy GUI and its tasks use for SFTP and Tailscale SSH servers. The next connection to each server will trust its current host key again.
+settings-reset-host-keys-confirm = Reset host keys
+settings-reset-host-keys-done = Saved SFTP host keys cleared
 settings-setup-wizard = Setup wizard
 settings-setup-wizard-description = Walk through connecting a store and start-on-login again.
 settings-open-wizard = Open setup wizard

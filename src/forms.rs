@@ -5,6 +5,7 @@ use crate::config::{
     slug_storage_name, weekday_label,
 };
 use crate::fl;
+use crate::views::error_box;
 use cosmic::Element;
 use cosmic::iced::Length;
 use cosmic::widget;
@@ -117,23 +118,6 @@ impl TaskForm {
             parsed
         };
 
-        if let Some(editing_id) = &self.editing_id {
-            let original = existing
-                .iter()
-                .find(|task| &task.id == editing_id)
-                .ok_or_else(|| "This task no longer exists.".to_string())?;
-            let mut task = original.clone();
-            task.name = name.to_string();
-            task.tag = self.tag.trim().to_string();
-            task.threads = threads;
-            task.hash = self.hash;
-            return Ok(task);
-        }
-
-        let store = self
-            .store_idx
-            .and_then(|index| stores.get(index))
-            .ok_or_else(|| "Choose a store to back up to.".to_string())?;
         let repo_path = self.repo_path.trim();
         if repo_path.is_empty() {
             return Err("Choose the folder you want to back up.".into());
@@ -154,6 +138,35 @@ impl TaskForm {
         {
             return Err("The backup ID can only contain letters, numbers, dots, dashes, and underscores.".into());
         }
+
+        if let Some(editing_id) = &self.editing_id {
+            let original = existing
+                .iter()
+                .find(|task| &task.id == editing_id)
+                .ok_or_else(|| "This task no longer exists.".to_string())?;
+            if existing.iter().any(|task| {
+                task.id != original.id
+                    && task.store_id == original.store_id
+                    && task.snapshot_id == snapshot_id
+            }) {
+                return Err(format!(
+                    "Another task already uses the backup ID `{snapshot_id}` with this store."
+                ));
+            }
+            let mut task = original.clone();
+            task.name = name.to_string();
+            task.repo_path = repo_path.to_string();
+            task.snapshot_id = snapshot_id.to_string();
+            task.tag = self.tag.trim().to_string();
+            task.threads = threads;
+            task.hash = self.hash;
+            return Ok(task);
+        }
+
+        let store = self
+            .store_idx
+            .and_then(|index| stores.get(index))
+            .ok_or_else(|| "Choose a store to back up to.".to_string())?;
         if existing.iter().any(|task| {
             task.store_id == store.id && task.snapshot_id == snapshot_id
         }) {
@@ -203,7 +216,7 @@ pub fn view_task_form<'a>(form: &'a TaskForm, stores: &'a [Store]) -> Element<'a
     let mut content = widget::column::with_capacity(16).spacing(12);
 
     if stores.is_empty() {
-        content = content.push(widget::warning(fl!("task-no-stores")));
+        content = content.push(error_box(fl!("task-no-stores")));
     }
 
     content = content.push(form_field(
@@ -223,11 +236,27 @@ pub fn view_task_form<'a>(form: &'a TaskForm, stores: &'a [Store]) -> Element<'a
         content = content.push(widget::settings::item::builder(fl!("task-store")).control(
             widget::text::body(store_name),
         ));
-        content = content.push(widget::settings::item::builder(fl!("task-folder")).control(
-            widget::text::body(form.repo_path.as_str()),
+        content = content.push(form_field(
+            fl!("task-folder"),
+            widget::row::with_capacity(2)
+                .spacing(8)
+                .push(
+                    widget::text_input("/home/you/Documents", form.repo_path.as_str())
+                        .on_input(TaskFormMessage::SetRepo)
+                        .width(Length::Fill),
+                )
+                .push(
+                    widget::button::standard(fl!("browse"))
+                        .on_press(TaskFormMessage::BrowseRepo),
+                ),
+            Some("Changing the folder re-attaches this task to the store there. A matching .duplicacy folder is adopted, or a new one is created."),
         ));
-        content = content.push(widget::settings::item::builder(fl!("task-backup-id")).control(
-            widget::text::body(form.snapshot_id.as_str()),
+        content = content.push(form_field(
+            fl!("task-backup-id"),
+            widget::text_input("documents", form.snapshot_id.as_str())
+                .on_input(TaskFormMessage::SetSnapshot)
+                .width(Length::Fill),
+            Some("The snapshot ID in the store. Change it if this folder used a different backup ID before."),
         ));
     } else {
         let selected = form.store_idx;
@@ -303,7 +332,7 @@ pub fn view_task_form<'a>(form: &'a TaskForm, stores: &'a [Store]) -> Element<'a
     ));
 
     if let Some(error) = &form.error {
-        content = content.push(widget::warning(error.as_str()));
+        content = content.push(error_box(error.as_str()));
     }
 
     let actions = widget::row::with_capacity(2)
@@ -484,7 +513,7 @@ pub fn view_schedule_form<'a>(
     let mut content = widget::column::with_capacity(16).spacing(12);
 
     if tasks.is_empty() {
-        content = content.push(widget::warning(fl!("schedule-no-tasks")));
+        content = content.push(error_box(fl!("schedule-no-tasks")));
     }
 
     content = content.push(schedule_field(
@@ -586,7 +615,7 @@ pub fn view_schedule_form<'a>(
     }
 
     if let Some(error) = &form.error {
-        content = content.push(widget::warning(error.as_str()));
+        content = content.push(error_box(error.as_str()));
     }
 
     let actions = widget::row::with_capacity(2)

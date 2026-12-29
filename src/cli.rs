@@ -70,6 +70,14 @@ pub fn app_data_dir() -> PathBuf {
         .join("duplicacy-gui")
 }
 
+/// A tiny, app-owned repository used for `duplicacy info` probes. Duplicacy's
+/// SFTP backend needs a preference path to look up (and pin on first use) SSH
+/// host keys; without one it refuses to connect with "Can't verify SSH host
+/// since the preference path is not set".
+pub fn probe_repo_dir() -> PathBuf {
+    app_data_dir().join("probe")
+}
+
 fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
@@ -425,12 +433,6 @@ pub struct StorageInfo {
     pub error: Option<String>,
 }
 
-impl StorageInfo {
-    pub fn has_snapshots(&self) -> bool {
-        !self.snapshot_ids.is_empty()
-    }
-}
-
 /// Parse `duplicacy info <url>` output.
 pub fn parse_storage_info(result: &CliRunResult) -> StorageInfo {
     let text = result.text();
@@ -451,12 +453,37 @@ pub fn parse_storage_info(result: &CliRunResult) -> StorageInfo {
             info.encrypted = true;
             continue;
         }
+        // `info` lists snapshot directories even when the config could not be
+        // read; for a brand-new storage this benign line is printed after the
+        // "has not been initialized" line (handled above).
+        if line_lower.starts_with("failed to list repository ids") {
+            continue;
+        }
+        // When the config was decrypted successfully, the info command prints
+        // the storage configuration before the snapshot IDs.
+        if line_lower.starts_with("compression level:")
+            || line_lower.starts_with("average chunk size:")
+            || line_lower.starts_with("maximum chunk size:")
+            || line_lower.starts_with("minimum chunk size:")
+            || line_lower.starts_with("chunk seed:")
+            || line_lower.starts_with("zstd compression is enabled")
+            || line_lower.starts_with("hash key:")
+            || line_lower.starts_with("id key:")
+            || line_lower.starts_with("file chunks are encrypted")
+            || line_lower.starts_with("metadata chunks are encrypted")
+            || line_lower.starts_with("data shards:")
+            || line_lower.starts_with("public key:")
+            || line_lower.starts_with("rsa public key")
+        {
+            continue;
+        }
         if line_lower.starts_with("failed")
             || line_lower.starts_with("invalid")
             || line_lower.starts_with("error")
             || line_lower.contains("must be at least")
             || line_lower.contains("is not found in keychain")
             || line_lower.contains("incorrect usage")
+            || line_lower.contains("has an invalid")
         {
             info.error = Some(text.clone());
             info.initialized = false;

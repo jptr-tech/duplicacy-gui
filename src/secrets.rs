@@ -18,7 +18,8 @@ pub struct Secrets {
 }
 
 pub fn secrets_path() -> PathBuf {
-    dirs::config_dir()
+    cosmic::cosmic_config::get_config_dir()
+        .or_else(dirs::config_dir)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("duplicacy-gui")
         .join("secrets.json")

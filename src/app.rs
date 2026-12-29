@@ -8,6 +8,7 @@ use crate::config::{
     slug_storage_name,
 };
 use crate::fl;
+use crate::filters;
 use crate::forms::{self, ScheduleForm, ScheduleFormMessage, TaskForm, TaskFormMessage};
 use crate::restore::{LoadState, RestoreMessage, RestoreState};
 use crate::runtime::{self, JobKind, JobOutcome, LogKind, QueuedJob, Runtime};
@@ -21,11 +22,12 @@ use crate::welcome::{self, Welcome, WelcomeMessage, WelcomeStep};
 use cosmic::Application;
 use cosmic::app::Task;
 use cosmic::cosmic_config::{self, CosmicConfigEntry};
-use cosmic::iced::{Alignment, Length, Subscription, window};
+use cosmic::iced::{Alignment, Length, Subscription, widget::text_editor, window};
 use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, icon, menu, nav_bar};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -122,6 +124,7 @@ pub enum ConfirmAction {
     RemoveStore(String),
     RemoveTask(String),
     RemoveSchedule(String),
+    ResetHostKeys,
 }
 
 #[derive(Clone, Debug)]
@@ -131,6 +134,9 @@ pub enum DialogState {
     TaskForm,
     ScheduleForm,
     Prune {
+        task_id: String,
+    },
+    Filters {
         task_id: String,
     },
     Confirm {
@@ -155,11 +161,18 @@ pub struct CliState {
     pub version_error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyPhase {
+    Initial,
+    PasswordCheck,
+}
+
 #[derive(Clone, Debug)]
 pub struct StoreVerifyOutcome {
     pub candidate: Option<StoreCandidate>,
     pub info: cli::StorageInfo,
     pub error: Option<String>,
+    pub phase: VerifyPhase,
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +221,16 @@ pub enum Message {
     PruneTask(String),
     PruneKeepInput(String),
     ConfirmPrune,
+    EditFilters(String),
+    FiltersAction(text_editor::Action),
+    FiltersQuickAdd(usize),
+    ToggleTreeDir(String),
+    TreeExclude {
+        rel_path: String,
+        is_dir: bool,
+    },
+    SaveFilters,
+    FiltersScanFinished,
     // Schedules
     ScheduleForm(ScheduleFormMessage),
     NewSchedule,
@@ -223,6 +246,7 @@ pub enum Message {
     SetCloseToTray(bool),
     SetNotifications(bool),
     OpenWelcome,
+    ResetHostKeys,
     // Misc
     FolderPicked {
         target: FolderTarget,
@@ -233,6 +257,66 @@ pub enum Message {
     // Jobs & config
     JobDone(Box<JobOutcome>),
 }
+
+#[derive(Clone, Debug)]
+struct TreeEntry {
+    name: String,
+    rel_path: String,
+    is_dir: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TreeDir {
+    entries: Vec<TreeEntry>,
+    truncated: usize,
+    error: Option<String>,
+}
+
+struct FiltersSizes {
+    generation: u64,
+    scanning: bool,
+    sizes: HashMap<Arc<str>, u64>,
+    files: Arc<Vec<(Arc<str>, u64)>>,
+    dirs: Arc<Vec<Arc<str>>>,
+    error: Option<String>,
+    desired_patterns: Vec<String>,
+    totals_generation: u64,
+    totals_scanning: bool,
+    included: u64,
+    excluded: u64,
+    total: u64,
+    cancel: Arc<AtomicBool>,
+    scanned: Arc<AtomicU64>,
+}
+
+impl Default for FiltersSizes {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            scanning: false,
+            sizes: HashMap::new(),
+            files: Arc::new(Vec::new()),
+            dirs: Arc::new(Vec::new()),
+            error: None,
+            desired_patterns: Vec::new(),
+            totals_generation: 0,
+            totals_scanning: false,
+            included: 0,
+            excluded: 0,
+            total: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            scanned: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+const FILTER_PRESETS: [(&str, &[&str]); 5] = [
+    ("Caches", &["-*.cache/"]),
+    ("Trash", &["-*.local/share/Trash/"]),
+    ("node_modules", &["-*node_modules/"]),
+    (".git", &["-*.git/"]),
+    ("Temp files", &["-*.tmp", "-*~", "-*.swp"]),
+];
 
 pub struct AppModel {
     pub(crate) core: cosmic::Core,
@@ -258,6 +342,12 @@ pub struct AppModel {
     context_page: ContextPage,
     toasts: widget::Toasts<Message>,
     last_tray: Option<TrayState>,
+    filters_task_id: Option<String>,
+    filters_content: text_editor::Content<cosmic::Renderer>,
+    filters_error: Option<String>,
+    tree_dirs: BTreeMap<String, TreeDir>,
+    tree_expanded: BTreeSet<String>,
+    filters_sizes: Arc<Mutex<FiltersSizes>>,
 }
 
 impl cosmic::Application for AppModel {
@@ -276,10 +366,22 @@ impl cosmic::Application for AppModel {
     }
 
     fn init(core: cosmic::Core, flags: Flags) -> (Self, Task<Message>) {
-        let config_handler = cosmic_config::Config::new(Self::APP_ID, Config::VERSION).ok();
+        let mut startup_errors: Vec<String> = Vec::new();
+        let config_handler = match cosmic_config::Config::new(Self::APP_ID, Config::VERSION) {
+            Ok(handler) => Some(handler),
+            Err(error) => {
+                startup_errors.push(format!("Could not open app config: {error}"));
+                None
+            }
+        };
         let config = match config_handler.as_ref().map(Config::get_entry) {
             Some(Ok(config)) => config,
-            Some(Err((_, config))) => config,
+            Some(Err((errors, config))) => {
+                for error in errors {
+                    startup_errors.push(format!("Could not load part of app config: {error}"));
+                }
+                config
+            }
             None => Config::default(),
         };
         let secrets = Secrets::load();
@@ -356,7 +458,38 @@ impl cosmic::Application for AppModel {
             context_page: ContextPage::Activity,
             toasts: widget::Toasts::new(Message::CloseToast),
             last_tray: None,
+            filters_task_id: None,
+            filters_content: text_editor::Content::default(),
+            filters_error: None,
+            tree_dirs: BTreeMap::new(),
+            tree_expanded: BTreeSet::new(),
+            filters_sizes: Arc::new(Mutex::new(FiltersSizes::default())),
         };
+
+        runtime::log_line(
+            &app.runtime,
+            LogKind::Info,
+            format!(
+                "Duplicacy GUI {} starting (Flatpak: {})",
+                env!("CARGO_PKG_VERSION"),
+                cli::is_flatpak()
+            ),
+        );
+        runtime::log_line(
+            &app.runtime,
+            LogKind::Info,
+            format!(
+                "Config dir: {} · secrets: {} · data dir: {}",
+                cosmic_config::get_config_dir()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "unavailable".into()),
+                crate::secrets::secrets_path_display(),
+                cli::app_data_dir().display()
+            ),
+        );
+        for error in startup_errors {
+            runtime::log_line(&app.runtime, LogKind::Error, error);
+        }
 
         let cli_check = app.refresh_cli();
         let open = if flags.background {
@@ -542,7 +675,7 @@ impl cosmic::Application for AppModel {
                         "Rules like 7:30 keep one snapshot every 7 days for snapshots older than 30 days. A second pass removes unreferenced chunks afterwards.",
                     ));
                 if let Some(error) = &self.prune_error {
-                    content = content.push(widget::warning(error.as_str()));
+                    content = content.push(views::error_box::<Message>(error.as_str()));
                 }
                 Some(
                     widget::dialog()
@@ -560,6 +693,7 @@ impl cosmic::Application for AppModel {
                         .into(),
                 )
             }
+            DialogState::Filters { task_id } => Some(self.view_filters_dialog(task_id)),
             DialogState::Confirm {
                 title,
                 body,
@@ -981,7 +1115,8 @@ impl cosmic::Application for AppModel {
                 if let Err(error) = result {
                     self.config.settings.start_at_login = false;
                     let save = self.save_config_toast();
-                    let toast = self.toast(fl!("start-at-login-failed", error = error.as_str()));
+                    let toast =
+                        self.toast_error(fl!("start-at-login-failed", error = error.as_str()));
                     return Task::batch([save, toast]);
                 }
                 Task::none()
@@ -1001,6 +1136,16 @@ impl cosmic::Application for AppModel {
                 self.store_form = StoreForm::new();
                 self.dialog = DialogState::None;
                 return self.update_title();
+            }
+            Message::ResetHostKeys => {
+                self.dialog = DialogState::Confirm {
+                    title: fl!("settings-reset-host-keys-title"),
+                    body: fl!("settings-reset-host-keys-body"),
+                    confirm_label: fl!("settings-reset-host-keys-confirm"),
+                    destructive: false,
+                    action: ConfirmAction::ResetHostKeys,
+                };
+                Task::none()
             }
             // ---------- Misc ----------
             Message::FolderPicked { target, path } => {
@@ -1024,6 +1169,32 @@ impl cosmic::Application for AppModel {
                 }
                 Task::none()
             }
+            Message::EditFilters(id) => return self.open_filters_editor(&id),
+            Message::FiltersAction(action) => {
+                self.filters_content.perform(action);
+                return self.refresh_filters_totals();
+            }
+            Message::FiltersQuickAdd(index) => {
+                if let Some((_, additions)) = FILTER_PRESETS.get(index) {
+                    let current = self.filters_content.text();
+                    let next = filters::append_patterns(&current, additions);
+                    if next != current {
+                        self.filters_content = text_editor::Content::with_text(&next);
+                        return self.refresh_filters_totals();
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleTreeDir(rel_path) => {
+                self.toggle_tree_dir(&rel_path);
+                Task::none()
+            }
+            Message::TreeExclude { rel_path, is_dir } => {
+                self.toggle_tree_exclude(&rel_path, is_dir);
+                return self.refresh_filters_totals();
+            }
+            Message::SaveFilters => return self.save_filters(),
+            Message::FiltersScanFinished => Task::none(),
             Message::ConfirmYes => {
                 let dialog = std::mem::replace(&mut self.dialog, DialogState::None);
                 if let DialogState::Confirm { action, .. } = dialog {
@@ -1034,6 +1205,11 @@ impl cosmic::Application for AppModel {
             Message::CancelDialog => {
                 self.dialog = DialogState::None;
                 self.prune_error = None;
+                self.filters_error = None;
+                self.filters_task_id = None;
+                self.tree_dirs.clear();
+                self.tree_expanded.clear();
+                self.clear_filters_sizes();
                 Task::none()
             }
             Message::JobDone(outcome) => return self.on_job_done(*outcome),
@@ -1055,6 +1231,13 @@ impl AppModel {
             .map(cosmic::action::app)
     }
 
+    /// Log an error to the activity log and stderr, and show it as a toast.
+    fn toast_error(&mut self, message: impl Into<String>) -> Task<Message> {
+        let message = message.into();
+        runtime::log_line(&self.runtime, LogKind::Error, format!("✗ {message}"));
+        self.toast(message)
+    }
+
     fn save_config(&mut self) -> Result<(), String> {
         if let Some(handler) = &self.config_handler {
             self.config
@@ -1068,7 +1251,14 @@ impl AppModel {
     fn save_config_toast(&mut self) -> Task<Message> {
         match self.save_config() {
             Ok(()) => Task::none(),
-            Err(error) => self.toast(format!("Could not save settings: {error}")),
+            Err(error) => {
+                let config_dir = cosmic_config::get_config_dir()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "unavailable".into());
+                self.toast_error(format!(
+                    "Could not save settings: {error} (config dir: {config_dir})"
+                ))
+            }
         }
     }
 
@@ -1498,32 +1688,11 @@ impl AppModel {
                         return Task::none();
                     }
                 }
+                let _ = resolved;
                 self.store_form.verifying = true;
                 self.store_form.error = None;
                 self.store_form.allow_save_anyway = false;
-                let program = resolved.path.clone();
-                let rt = self.runtime.clone();
-                cosmic::task::future(async move {
-                    let cmd = CliCommand {
-                        program,
-                        args: vec![
-                            "-background".to_string(),
-                            "info".to_string(),
-                            "-storage-name".to_string(),
-                            candidate.store.storage_name.clone(),
-                            candidate.store.url.clone(),
-                        ],
-                        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-                        env: env_for_store(&candidate.store, &candidate.creds),
-                    };
-                    let result = runtime::run_adhoc(&cmd, rt, "Verify store").await;
-                    let info = cli::parse_storage_info(&result);
-                    Message::StoreFormVerified(Box::new(StoreVerifyOutcome {
-                        candidate: Some(candidate),
-                        info,
-                        error: None,
-                    }))
-                })
+                self.spawn_store_probe(candidate, VerifyPhase::Initial, false)
             }
             StoreFormMessage::Cancel => {
                 self.store_form = StoreForm::new();
@@ -1540,6 +1709,13 @@ impl AppModel {
             }
             StoreFormMessage::ImportDestination(id, value) => {
                 self.store_form.set_import_destination(&id, value);
+                Task::none()
+            }
+            StoreFormMessage::ImportUseHome(id) => {
+                if let Some(home) = dirs::home_dir() {
+                    self.store_form
+                        .set_import_destination(&id, home.display().to_string());
+                }
                 Task::none()
             }
             StoreFormMessage::ImportBrowse(id) => Self::pick_folder(
@@ -1570,6 +1746,64 @@ impl AppModel {
         task
     }
 
+    fn spawn_store_probe(
+        &self,
+        candidate: StoreCandidate,
+        phase: VerifyPhase,
+        with_encryption: bool,
+    ) -> Task<Message> {
+        let Some(resolved) = &self.cli.resolved else {
+            return Task::none();
+        };
+        let program = resolved.path.clone();
+        let rt = self.runtime.clone();
+        cosmic::task::future(async move {
+            let probe_repo = cli::probe_repo_dir();
+            let _ = std::fs::create_dir_all(probe_repo.join(".duplicacy"));
+            let mut args = vec!["-background".to_string(), "info".to_string()];
+            if with_encryption {
+                args.push("-e".into());
+            }
+            args.push("-repository".into());
+            args.push(probe_repo.display().to_string());
+            args.push("-storage-name".into());
+            args.push(candidate.store.storage_name.clone());
+            args.push(candidate.store.url.clone());
+            let cmd = CliCommand {
+                program,
+                args,
+                cwd: probe_repo,
+                env: env_for_store(&candidate.store, &candidate.creds),
+            };
+            let title = if phase == VerifyPhase::PasswordCheck {
+                "Verify store password"
+            } else {
+                "Verify store"
+            };
+            let result = runtime::run_adhoc(&cmd, rt, title).await;
+            let info = cli::parse_storage_info(&result);
+            Message::StoreFormVerified(Box::new(StoreVerifyOutcome {
+                candidate: Some(candidate),
+                info,
+                error: None,
+                phase,
+            }))
+        })
+    }
+
+    fn finish_store_verified(
+        &mut self,
+        candidate: StoreCandidate,
+        snapshot_ids: Vec<String>,
+    ) -> Task<Message> {
+        if snapshot_ids.is_empty() || self.store_form.is_editing() {
+            self.commit_store(candidate, None)
+        } else {
+            self.store_form.enter_import(candidate, snapshot_ids);
+            Task::none()
+        }
+    }
+
     fn on_store_verified(&mut self, outcome: StoreVerifyOutcome) -> Task<Message> {
         self.store_form.verifying = false;
         if let Some(error) = outcome.error {
@@ -1577,45 +1811,78 @@ impl AppModel {
             self.store_form.allow_save_anyway = false;
             return Task::none();
         }
+        let phase = outcome.phase;
         if let Some(error) = &outcome.info.error {
             self.store_form.error = Some(tail_text(error, 8));
-            self.store_form.allow_save_anyway = outcome.candidate.is_some();
+            self.store_form.allow_save_anyway =
+                phase == VerifyPhase::Initial && outcome.candidate.is_some();
             return Task::none();
         }
         let Some(mut candidate) = outcome.candidate else {
             return Task::none();
         };
-        let info = &outcome.info;
-        if info.initialized {
-            candidate.store.encrypted = info.encrypted;
-            if !info.encrypted {
+        let info = outcome.info.clone();
+        self.store_form.allow_save_anyway = false;
+
+        match phase {
+            VerifyPhase::Initial => {
+                if !info.initialized {
+                    runtime::log_line(
+                        &self.runtime,
+                        LogKind::Info,
+                        "Store verified: new storage, it will be initialized when the first task is created",
+                    );
+                    return self.finish_store_verified(candidate, Vec::new());
+                }
+                if info.encrypted {
+                    let has_password = candidate
+                        .creds
+                        .get("password")
+                        .is_some_and(|password| !password.is_empty());
+                    if candidate.store.encrypted && has_password {
+                        self.store_form.verifying = true;
+                        self.store_form.error = None;
+                        return self.spawn_store_probe(
+                            candidate,
+                            VerifyPhase::PasswordCheck,
+                            true,
+                        );
+                    }
+                    self.store_form.encrypted = true;
+                    self.store_form.error = Some(
+                        "This store already exists and is encrypted with a password. Enter its password to continue."
+                            .into(),
+                    );
+                    return Task::none();
+                }
+                // Existing unencrypted storage: correct a mistakenly enabled encryption toggle.
+                if candidate.store.encrypted || candidate.creds.contains_key("password") {
+                    self.store_form.encrypted = false;
+                    self.store_form.password.clear();
+                    self.store_form.password_confirm.clear();
+                }
+                candidate.store.encrypted = false;
                 candidate.creds.remove("password");
                 candidate
                     .store
                     .credential_keys
                     .retain(|key| key != "password");
+                runtime::log_line(
+                    &self.runtime,
+                    LogKind::Info,
+                    "Store verified: existing unencrypted Duplicacy storage",
+                );
+                self.finish_store_verified(candidate, info.snapshot_ids.clone())
             }
-            runtime::log_line(
-                &self.runtime,
-                LogKind::Info,
-                if info.encrypted {
-                    "Store verified: existing encrypted Duplicacy storage"
-                } else {
-                    "Store verified: existing unencrypted Duplicacy storage"
-                },
-            );
-        } else {
-            runtime::log_line(
-                &self.runtime,
-                LogKind::Info,
-                "Store verified: new storage, it will be initialized when the first task is created",
-            );
-        }
-        if info.initialized && info.has_snapshots() {
-            self.store_form.enter_import(candidate, info.snapshot_ids.clone());
-            Task::none()
-        } else {
-            self.commit_store(candidate, None)
+            VerifyPhase::PasswordCheck => {
+                runtime::log_line(
+                    &self.runtime,
+                    LogKind::Info,
+                    "Store verified: existing encrypted Duplicacy storage",
+                );
+                candidate.store.encrypted = true;
+                self.finish_store_verified(candidate, info.snapshot_ids.clone())
+            }
         }
     }
 
@@ -1628,7 +1895,12 @@ impl AppModel {
         let editing = self.config.store(&candidate.store.id).is_some();
         self.secrets.set(&candidate.store.id, candidate.creds.clone());
         if let Err(error) = self.secrets.save() {
-            self.store_form.error = Some(format!("Could not save credentials: {error}"));
+            let message = format!(
+                "Could not save credentials to {}: {error}",
+                crate::secrets::secrets_path_display()
+            );
+            runtime::log_line(&self.runtime, LogKind::Error, format!("✗ {message}"));
+            self.store_form.error = Some(message);
             return Task::none();
         }
         if let Some(existing) = self
@@ -1738,29 +2010,36 @@ impl AppModel {
                 let editing = self.task_form.is_editing();
                 let mut tasks = Vec::new();
                 if editing {
+                    let previous = self.config.task(&task.id).cloned();
+                    let needs_reinit = previous.as_ref().is_some_and(|old| {
+                        old.repo_path != task.repo_path || old.snapshot_id != task.snapshot_id
+                    });
                     if let Some(existing) = self
                         .config
                         .tasks
                         .iter_mut()
                         .find(|existing| existing.id == task.id)
                     {
-                        *existing = task;
+                        *existing = task.clone();
+                        if needs_reinit {
+                            existing.init_pending = true;
+                            existing.setup_error = None;
+                            existing.last_result = None;
+                        }
                     }
                     self.dialog = DialogState::None;
                     tasks.push(self.save_config_toast());
                     tasks.push(self.toast(fl!("task-updated-toast")));
+                    if needs_reinit {
+                        tasks.push(self.start_or_queue_init(&task.id));
+                    }
                 } else {
                     // A repository that already has a mismatched .duplicacy setup cannot be initialized.
                     if let Some(store) = self.config.store(&task.store_id) {
-                        let prefs_path = Path::new(&task.repo_path)
-                            .join(".duplicacy")
-                            .join("preferences");
-                        if prefs_path.exists() && !prefs_match(&task.repo_path, store, &task.snapshot_id)
+                        if let PrefsState::Mismatch { detail } =
+                            prefs_status(&task.repo_path, store, &task.snapshot_id)
                         {
-                            self.task_form.error = Some(
-                                "This folder already contains a .duplicacy configuration for a different storage or backup ID. Choose another folder, or remove its .duplicacy folder first."
-                                    .into(),
-                            );
+                            self.task_form.error = Some(detail);
                             return Task::none();
                         }
                     }
@@ -1802,29 +2081,32 @@ impl AppModel {
             let toast = self.toast(fl!("task-setup-failed"));
             return Task::batch([save, toast]);
         };
-        let prefs_path = Path::new(&task.repo_path)
-            .join(".duplicacy")
-            .join("preferences");
-        if prefs_path.exists() {
-            let mut tasks = Vec::new();
-            if prefs_match(&task.repo_path, &store, &task.snapshot_id) {
+        match prefs_status(&task.repo_path, &store, &task.snapshot_id) {
+            PrefsState::Missing => {}
+            PrefsState::Compatible => {
                 if let Some(task) = self.config.task_mut(task_id) {
                     task.init_pending = false;
                     task.setup_error = None;
                 }
-                tasks.push(self.save_config_toast());
-            } else {
+                runtime::log_line(
+                    &self.runtime,
+                    LogKind::Info,
+                    format!(
+                        "Adopted existing .duplicacy repository for “{}” at {}",
+                        task.name, task.repo_path
+                    ),
+                );
+                return self.save_config_toast();
+            }
+            PrefsState::Mismatch { detail } => {
                 if let Some(task) = self.config.task_mut(task_id) {
                     task.init_pending = false;
-                    task.setup_error = Some(
-                        "This folder already contains a .duplicacy configuration for a different storage or backup ID."
-                            .into(),
-                    );
+                    task.setup_error = Some(detail);
                 }
-                tasks.push(self.save_config_toast());
-                tasks.push(self.toast(fl!("task-setup-failed")));
+                let save = self.save_config_toast();
+                let toast = self.toast(fl!("task-setup-failed"));
+                return Task::batch([save, toast]);
             }
-            return Task::batch(tasks);
         }
         match self.job_init_task(task_id) {
             Ok(job) => self.enqueue_jobs(vec![job]),
@@ -1863,7 +2145,10 @@ impl AppModel {
                 self.config.stores.retain(|store| store.id != id);
                 self.secrets.remove(&id);
                 if let Err(error) = self.secrets.save() {
-                    return self.toast(format!("Could not save credentials: {error}"));
+                    return self.toast_error(format!(
+                        "Could not save credentials to {}: {error}",
+                        crate::secrets::secrets_path_display()
+                    ));
                 }
                 let save = self.save_config_toast();
                 let toast = self.toast(fl!("store-removed-toast"));
@@ -1884,6 +2169,27 @@ impl AppModel {
                 let save = self.save_config_toast();
                 let toast = self.toast(fl!("schedule-removed-toast"));
                 Task::batch([save, toast])
+            }
+            ConfirmAction::ResetHostKeys => {
+                let mut paths = vec![cli::probe_repo_dir()
+                    .join(".duplicacy")
+                    .join("known_hosts")];
+                for task in &self.config.tasks {
+                    paths.push(
+                        Path::new(&task.repo_path)
+                            .join(".duplicacy")
+                            .join("known_hosts"),
+                    );
+                }
+                for path in paths {
+                    let _ = std::fs::remove_file(path);
+                }
+                runtime::log_line(
+                    &self.runtime,
+                    LogKind::Info,
+                    "Cleared saved SFTP host keys for the probe store and all task repositories",
+                );
+                self.toast(fl!("settings-reset-host-keys-done"))
             }
         }
     }
@@ -2649,6 +2955,441 @@ impl AppModel {
     }
 
     // ------------------------------------------------------------------
+    // Excludes & filters editor
+    // ------------------------------------------------------------------
+
+    fn open_filters_editor(&mut self, task_id: &str) -> Task<Message> {
+        let Some(task) = self.config.task(task_id).cloned() else {
+            return Task::none();
+        };
+        if task.init_pending || task.setup_error.is_some() {
+            return self.toast(fl!("task-setup-pending-toast"));
+        }
+        let repo = Path::new(&task.repo_path);
+        if !repo.is_dir() {
+            return self.toast(format!("The folder {} does not exist.", task.repo_path));
+        }
+        let path = repo.join(".duplicacy").join("filters");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return self.toast(format!("Could not read {}: {error}", path.display()));
+            }
+        };
+        self.filters_task_id = Some(task_id.to_string());
+        self.filters_error = None;
+        self.filters_content = text_editor::Content::with_text(&text);
+        self.tree_dirs.clear();
+        self.tree_expanded.clear();
+        self.tree_dirs.insert(String::new(), read_tree_dir(repo, ""));
+        self.dialog = DialogState::Filters {
+            task_id: task_id.to_string(),
+        };
+
+        let patterns_snapshot = filters::pattern_lines(&text);
+        let generation = {
+            let mut sizes = self
+                .filters_sizes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            sizes.generation = sizes.generation.wrapping_add(1);
+            let generation = sizes.generation;
+            *sizes = FiltersSizes {
+                generation,
+                scanning: true,
+                desired_patterns: patterns_snapshot,
+                ..Default::default()
+            };
+            generation
+        };
+        let repo_path = PathBuf::from(&task.repo_path);
+        let sizes_arc = self.filters_sizes.clone();
+        let (cancel, scanned) = {
+            let sizes = self
+                .filters_sizes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            (sizes.cancel.clone(), sizes.scanned.clone())
+        };
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                scan_sizes(&repo_path, cancel, scanned)
+            })
+            .await;
+            let mut totals_job: Option<(
+                Arc<Vec<(Arc<str>, u64)>>,
+                Arc<Vec<Arc<str>>>,
+                Vec<String>,
+                u64,
+            )> = None;
+            if let Ok(mut sizes) = sizes_arc.lock() {
+                if sizes.generation == generation {
+                    sizes.scanning = false;
+                    match result {
+                        Ok(Ok((all, files, dirs))) => {
+                            sizes.sizes = all;
+                            let files = Arc::new(files);
+                            let dirs = Arc::new(dirs);
+                            sizes.files = files.clone();
+                            sizes.dirs = dirs.clone();
+                            let patterns = sizes.desired_patterns.clone();
+                            sizes.totals_generation = sizes.totals_generation.wrapping_add(1);
+                            let totals_generation = sizes.totals_generation;
+                            sizes.totals_scanning = true;
+                            totals_job = Some((files, dirs, patterns, totals_generation));
+                        }
+                        Ok(Err(error)) => {
+                            sizes.error = Some(error);
+                            sizes.totals_scanning = false;
+                        }
+                        Err(error) => {
+                            sizes.error = Some(error.to_string());
+                            sizes.totals_scanning = false;
+                        }
+                    }
+                }
+            }
+            if let Some((files, dirs, patterns, totals_generation)) = totals_job {
+                let computed = tokio::task::spawn_blocking(move || {
+                    compute_totals(files.as_slice(), dirs.as_slice(), &patterns)
+                })
+                .await;
+                if let Ok((included, excluded, total)) = computed {
+                    if let Ok(mut sizes) = sizes_arc.lock() {
+                        if sizes.generation == generation
+                            && sizes.totals_generation == totals_generation
+                        {
+                            sizes.included = included;
+                            sizes.excluded = excluded;
+                            sizes.total = total;
+                            sizes.totals_scanning = false;
+                        }
+                    }
+                }
+            }
+            Message::FiltersScanFinished
+        })
+    }
+
+    fn clear_filters_sizes(&mut self) {
+        let mut sizes = self
+            .filters_sizes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        sizes.cancel.store(true, Ordering::Relaxed);
+        sizes.generation = sizes.generation.wrapping_add(1);
+        let generation = sizes.generation;
+        *sizes = FiltersSizes {
+            generation,
+            ..Default::default()
+        };
+    }
+
+    /// Recompute the included/excluded totals off the UI thread, debounced so
+    /// typing in the pattern editor does not pile up work.
+    fn refresh_filters_totals(&mut self) -> Task<Message> {
+        let patterns = filters::pattern_lines(&self.filters_content.text());
+        let (generation, totals_generation, files, dirs) = {
+            let mut sizes = self
+                .filters_sizes
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            sizes.desired_patterns = patterns.clone();
+            if sizes.scanning || sizes.error.is_some() {
+                return Task::none();
+            }
+            let files = sizes.files.clone();
+            let dirs = sizes.dirs.clone();
+            sizes.totals_generation = sizes.totals_generation.wrapping_add(1);
+            let totals_generation = sizes.totals_generation;
+            sizes.totals_scanning = true;
+            (sizes.generation, totals_generation, files, dirs)
+        };
+        let sizes_arc = self.filters_sizes.clone();
+        cosmic::task::future(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            {
+                let sizes = sizes_arc
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if sizes.generation != generation
+                    || sizes.totals_generation != totals_generation
+                {
+                    return Message::FiltersScanFinished;
+                }
+            }
+            let computed = tokio::task::spawn_blocking(move || {
+                compute_totals(files.as_slice(), dirs.as_slice(), &patterns)
+            })
+            .await;
+            if let Ok((included, excluded, total)) = computed {
+                if let Ok(mut sizes) = sizes_arc.lock() {
+                    if sizes.generation == generation
+                        && sizes.totals_generation == totals_generation
+                    {
+                        sizes.included = included;
+                        sizes.excluded = excluded;
+                        sizes.total = total;
+                        sizes.totals_scanning = false;
+                    }
+                }
+            }
+            Message::FiltersScanFinished
+        })
+    }
+
+    fn reload_tree_dir(&mut self, rel_path: &str) {
+        let Some(task_id) = self.filters_task_id.clone() else {
+            return;
+        };
+        let Some(task) = self.config.task(&task_id) else {
+            return;
+        };
+        let dir = read_tree_dir(Path::new(&task.repo_path), rel_path);
+        self.tree_dirs.insert(rel_path.to_string(), dir);
+    }
+
+    fn toggle_tree_dir(&mut self, rel_path: &str) {
+        if self.tree_expanded.remove(rel_path) {
+            return;
+        }
+        self.tree_expanded.insert(rel_path.to_string());
+        if !self.tree_dirs.contains_key(rel_path) {
+            self.reload_tree_dir(rel_path);
+        }
+    }
+
+    fn toggle_tree_exclude(&mut self, rel_path: &str, is_dir: bool) {
+        let current = self.filters_content.text();
+        let pattern = filters::exact_exclude(rel_path, is_dir);
+        let (next, _added) = filters::toggle_exact_pattern(&current, &pattern);
+        self.filters_content = text_editor::Content::with_text(&next);
+    }
+
+    fn save_filters(&mut self) -> Task<Message> {
+        let Some(task_id) = self.filters_task_id.clone() else {
+            return Task::none();
+        };
+        let Some(task) = self.config.task(&task_id).cloned() else {
+            return Task::none();
+        };
+        let path = Path::new(&task.repo_path)
+            .join(".duplicacy")
+            .join("filters");
+        let mut text = self.filters_content.text();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        if let Some(parent) = path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                let message = format!("Could not create {}: {error}", parent.display());
+                runtime::log_line(&self.runtime, LogKind::Error, format!("✗ {message}"));
+                self.filters_error = Some(message);
+                return Task::none();
+            }
+        }
+        if let Err(error) = std::fs::write(&path, &text) {
+            let message = format!("Could not save {}: {error}", path.display());
+            runtime::log_line(&self.runtime, LogKind::Error, format!("✗ {message}"));
+            self.filters_error = Some(message);
+            return Task::none();
+        }
+        runtime::log_line(
+            &self.runtime,
+            LogKind::Info,
+            format!(
+                "Saved filters for “{}” to {} ({} pattern(s))",
+                task.name,
+                path.display(),
+                filters::pattern_lines(&text).len()
+            ),
+        );
+        self.filters_error = None;
+        self.filters_task_id = None;
+        self.tree_dirs.clear();
+        self.tree_expanded.clear();
+        self.clear_filters_sizes();
+        self.dialog = DialogState::None;
+        self.toast(fl!("filters-saved-toast"))
+    }
+
+    fn view_filters_dialog(&self, task_id: &str) -> Element<'_, Message> {
+        let task = self.config.task(task_id);
+        let task_name = task
+            .map(|task| task.name.clone())
+            .unwrap_or_else(|| "Task".to_string());
+        let repo_path = task
+            .map(|task| task.repo_path.clone())
+            .unwrap_or_default();
+        let path = Path::new(&repo_path)
+            .join(".duplicacy")
+            .join("filters");
+        let text = self.filters_content.text();
+        let patterns = filters::pattern_lines(&text);
+        let sizes_guard = self
+            .filters_sizes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let scanning = sizes_guard.scanning;
+        let scanned_count = sizes_guard.scanned.load(Ordering::Relaxed);
+        let totals_scanning = sizes_guard.totals_scanning;
+        let size_error = sizes_guard.error.clone();
+        let included = sizes_guard.included;
+        let excluded = sizes_guard.excluded;
+        let total = sizes_guard.total;
+        let sizes = &sizes_guard.sizes;
+
+        let tree: Element<_> = if self.tree_dirs.contains_key("") {
+            render_tree(
+                &self.tree_dirs,
+                &self.tree_expanded,
+                &patterns,
+                sizes,
+                scanning,
+                "",
+                0,
+            )
+        } else {
+            widget::text::caption(fl!("filters-tree-loading")).into()
+        };
+        let tree_panel = widget::column::with_capacity(2)
+            .spacing(6)
+            .width(Length::Fill)
+            .push(widget::text::heading(fl!("filters-tree-title")))
+            .push(
+                widget::container(
+                    widget::scrollable(tree)
+                        .height(Length::Fixed(240.0))
+                        .width(Length::Fill),
+                )
+                .class(cosmic::theme::Container::Card)
+                .padding(6)
+                .width(Length::Fill),
+            );
+
+        let editor = widget::TextEditor::new(&self.filters_content)
+            .on_action(Message::FiltersAction)
+            .height(Length::Fixed(240.0))
+            .width(360.0)
+            .padding(8)
+            .size(13)
+            .font(cosmic::font::mono())
+            .style(views::editor_style);
+        let editor_panel = widget::column::with_capacity(2)
+            .spacing(6)
+            .width(Length::Fixed(360.0))
+            .push(widget::text::heading(fl!("filters-patterns-title")))
+            .push(editor);
+
+        let panels = widget::row::with_capacity(2)
+            .spacing(12)
+            .width(Length::Fill)
+            .push(tree_panel)
+            .push(editor_panel);
+
+        let mut quick = widget::row::with_capacity(7)
+            .spacing(6)
+            .align_y(Alignment::Center);
+        quick = quick.push(widget::text::caption(fl!("filters-quick-add")));
+        for (index, (label, _)) in FILTER_PRESETS.iter().enumerate() {
+            quick = quick.push(
+                widget::button::standard(*label).on_press(Message::FiltersQuickAdd(index)),
+            );
+        }
+
+        let root_empty = self
+            .tree_dirs
+            .get("")
+            .is_some_and(|dir| dir.entries.is_empty() && dir.error.is_none());
+        let mut content = widget::column::with_capacity(12)
+            .spacing(10)
+            .width(Length::Fill)
+            .push(widget::text::body(fl!("filters-caption")))
+            .push(
+                widget::selectable_text::caption(path.display().to_string())
+                    .width(Length::Fill),
+            )
+            .push(panels);
+        if root_empty {
+            content = content.push(widget::text::caption(fl!("filters-tree-empty-hint")));
+        }
+        content = content
+            .push(quick)
+            .push(widget::text::caption(fl!("filters-help")));
+
+        let has_regex = patterns
+            .iter()
+            .any(|pattern| pattern.starts_with("e:") || pattern.starts_with("i:"));
+        if has_regex {
+            content = content.push(widget::text::caption(fl!("filters-regex-preview-note")));
+        }
+        let total_line: Element<_> = if scanning {
+            widget::row::with_capacity(2)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(widget::indeterminate_circular())
+                .push(widget::text::body(format!(
+                    "{} ({scanned_count} items scanned)",
+                    fl!("filters-scanning-sizes")
+                )))
+                .into()
+        } else if let Some(error) = &size_error {
+            views::error_box(format!("Could not calculate folder sizes: {error}"))
+        } else if totals_scanning {
+            widget::row::with_capacity(2)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .push(widget::indeterminate_circular())
+                .push(widget::text::body(fl!("filters-calculating-total")))
+                .into()
+        } else {
+            let included_text = cli::human_size(included);
+            let excluded_text = cli::human_size(excluded);
+            let total_text = cli::human_size(total);
+            widget::text::body(fl!(
+                "filters-total-size",
+                included = included_text.as_str(),
+                excluded = excluded_text.as_str(),
+                total = total_text.as_str()
+            ))
+            .into()
+        };
+        content = content.push(widget::container(total_line).width(Length::Fill));
+
+        match filters::warning_code(&text) {
+            Some("unspecified") => {
+                content = content.push(views::error_box(fl!("filters-unspecified-warning")));
+            }
+            Some("whitelist") => {
+                content = content.push(views::error_box(fl!("filters-whitelist-warning")));
+            }
+            _ => {}
+        }
+        if let Some(error) = &self.filters_error {
+            content = content.push(views::error_box(error.as_str()));
+        }
+
+        let actions = widget::row::with_capacity(3)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(
+                widget::button::suggested(fl!("filters-save"))
+                    .on_press(Message::SaveFilters),
+            )
+            .push(
+                widget::button::standard(fl!("cancel")).on_press(Message::CancelDialog),
+            );
+        content = content.push(actions);
+
+        widget::dialog()
+            .title(format!("{} — {}", fl!("filters-title"), task_name))
+            .width(Length::Fixed(860.0))
+            .control(content)
+            .into()
+    }
+
+    // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
 
@@ -2659,7 +3400,7 @@ impl AppModel {
                 Ok(response) => response.url().to_file_path().ok(),
                 Err(cosmic::dialog::file_chooser::Error::Cancelled) => None,
                 Err(error) => {
-                    eprintln!("Folder dialog error: {error}");
+                    eprintln!("duplicacy-gui: folder dialog error: {error}");
                     None
                 }
             };
@@ -2690,29 +3431,102 @@ fn tail_text(value: &str, lines: usize) -> String {
     }
 }
 
-fn prefs_match(repo_path: &str, store: &Store, snapshot_id: &str) -> bool {
-    let path = Path::new(repo_path).join(".duplicacy").join("preferences");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
+enum PrefsState {
+    Missing,
+    Compatible,
+    Mismatch { detail: String },
+}
+
+fn read_preferences_entries(repo_path: &Path) -> Result<Vec<serde_json::Value>, String> {
+    let path = repo_path.join(".duplicacy").join("preferences");
+    let text = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| error.to_string())?;
+    value
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "preferences is not a list".to_string())
+}
+
+fn prefs_status(repo_path: &str, store: &Store, snapshot_id: &str) -> PrefsState {
+    let repo = Path::new(repo_path);
+    let prefs_path = repo.join(".duplicacy").join("preferences");
+    if !prefs_path.exists() {
+        return PrefsState::Missing;
+    }
+    let entries = match read_preferences_entries(repo) {
+        Ok(entries) if !entries.is_empty() => entries,
+        Ok(_) => {
+            return PrefsState::Mismatch {
+                detail: "This folder already has an empty .duplicacy/preferences file. Remove its .duplicacy folder or choose another folder.".into(),
+            };
+        }
+        Err(error) => {
+            return PrefsState::Mismatch {
+                detail: format!("Could not read the existing .duplicacy/preferences in this folder: {error}"),
+            };
+        }
     };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return false;
-    };
-    let Some(entries) = value.as_array() else {
-        return false;
-    };
-    entries.iter().any(|entry| {
-        entry["storage"].as_str() == Some(store.url.as_str())
-            && entry["id"].as_str() == Some(snapshot_id)
-    })
+
+    for (index, entry) in entries.iter().enumerate() {
+        let name = entry["name"].as_str().unwrap_or("");
+        let id = entry["id"].as_str().unwrap_or("");
+        let storage = entry["storage"].as_str().unwrap_or("");
+        let same_id = id == snapshot_id;
+        let name_matches = name == store.storage_name;
+        // Match either the storage name (the same store reached via a different
+        // hostname, e.g. MagicDNS vs Tailscale IP) or the exact storage URL.
+        if same_id && (name_matches || storage == store.url) {
+            let needs_name_fix = name != store.storage_name;
+            let needs_url_fix = storage != store.url;
+            if needs_name_fix || needs_url_fix {
+                // Normalize the entry to the store configured in the app so
+                // `-storage <name>`, env vars, and the storage URL all line up.
+                let mut updated = entries.clone();
+                if let Some(item) = updated.get_mut(index) {
+                    item["name"] = serde_json::Value::String(store.storage_name.clone());
+                    item["storage"] = serde_json::Value::String(store.url.clone());
+                }
+                if let Ok(json) = serde_json::to_string_pretty(&updated) {
+                    if std::fs::write(&prefs_path, json).is_ok() {
+                        runtime_log_prefs_normalized(&prefs_path, store, snapshot_id);
+                    }
+                }
+            }
+            return PrefsState::Compatible;
+        }
+    }
+
+    let summary = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "storage “{}”, backup ID “{}”",
+                entry["name"].as_str().unwrap_or("?"),
+                entry["id"].as_str().unwrap_or("?")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    PrefsState::Mismatch {
+        detail: format!(
+            "This folder already has a Duplicacy configuration for {summary}. Change this task's Backup ID to match, or choose another folder (or remove its .duplicacy folder)."
+        ),
+    }
 }
 
 fn ensure_restore_prefs(destination: &Path, store: &Store, task: &ConfigTask) -> Result<(), String> {
     let prefs_dir = destination.join(".duplicacy");
     let prefs_path = prefs_dir.join("preferences");
     if prefs_path.exists() {
-        let text = std::fs::read_to_string(&prefs_path).unwrap_or_default();
-        if text.contains(&store.url) && text.contains(&task.snapshot_id) {
+        let compatible = read_preferences_entries(destination)
+            .map(|entries| {
+                entries.iter().any(|entry| {
+                    entry["name"].as_str() == Some(store.storage_name.as_str())
+                        && entry["id"].as_str() == Some(task.snapshot_id.as_str())
+                })
+            })
+            .unwrap_or(false);
+        if compatible {
             return Ok(());
         }
         return Err(
@@ -2740,4 +3554,390 @@ fn ensure_restore_prefs(destination: &Path, store: &Store, task: &ConfigTask) ->
         serde_json::to_string_pretty(&prefs).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())
+}
+
+const TREE_ENTRY_LIMIT: usize = 1000;
+
+fn read_tree_dir(repo: &Path, rel_path: &str) -> TreeDir {
+    let dir_path = if rel_path.is_empty() {
+        repo.to_path_buf()
+    } else {
+        repo.join(rel_path)
+    };
+    let read_dir = match std::fs::read_dir(&dir_path) {
+        Ok(read_dir) => read_dir,
+        Err(error) => {
+            return TreeDir {
+                error: Some(error.to_string()),
+                ..Default::default()
+            };
+        }
+    };
+    let mut entries = Vec::new();
+    let mut truncated = 0usize;
+    for item in read_dir.flatten() {
+        let name = item.file_name().to_string_lossy().to_string();
+        if name == ".duplicacy" {
+            continue;
+        }
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        if entries.len() >= TREE_ENTRY_LIMIT {
+            truncated += 1;
+            continue;
+        }
+        let rel = if rel_path.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_path}/{name}")
+        };
+        entries.push(TreeEntry {
+            name,
+            rel_path: rel,
+            is_dir: file_type.is_dir(),
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    TreeDir {
+        entries,
+        truncated,
+        error: None,
+    }
+}
+
+fn render_tree<'a>(
+    tree_dirs: &'a BTreeMap<String, TreeDir>,
+    expanded: &'a BTreeSet<String>,
+    patterns: &[String],
+    sizes: &HashMap<Arc<str>, u64>,
+    scanning: bool,
+    dir_key: &str,
+    depth: usize,
+) -> Element<'a, Message> {
+    let mut column = widget::column::with_capacity(8)
+        .spacing(2)
+        .width(Length::Fill);
+    let Some(dir) = tree_dirs.get(dir_key) else {
+        return column.into();
+    };
+    if let Some(error) = &dir.error {
+        column = column.push(views::error_box(format!(
+            "Could not read folder: {error}"
+        )));
+    }
+    if dir.entries.is_empty() && dir.error.is_none() {
+        column = column.push(widget::text::caption(fl!("filters-tree-empty")));
+    }
+    for entry in &dir.entries {
+        column = column.push(render_tree_entry(
+            tree_dirs, expanded, patterns, sizes, scanning, entry, depth,
+        ));
+    }
+    if dir.truncated > 0 {
+        column = column.push(widget::text::caption(format!(
+            "… and {} more entries not shown",
+            dir.truncated
+        )));
+    }
+    column.into()
+}
+
+fn render_tree_entry<'a>(
+    tree_dirs: &'a BTreeMap<String, TreeDir>,
+    expanded: &'a BTreeSet<String>,
+    patterns: &[String],
+    sizes: &HashMap<Arc<str>, u64>,
+    scanning: bool,
+    entry: &'a TreeEntry,
+    depth: usize,
+) -> Element<'a, Message> {
+    let excluded = filters::is_excluded(&entry.rel_path, entry.is_dir, patterns);
+    let exact = filters::exact_exclude(&entry.rel_path, entry.is_dir);
+    let has_exact = filters::has_exact_pattern(patterns, &exact);
+
+    let mut row = widget::row::with_capacity(6)
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    if depth > 0 {
+        row = row.push(
+            widget::space::horizontal().width(Length::Fixed(depth as f32 * 14.0)),
+        );
+    }
+    if entry.is_dir && !excluded {
+        let is_expanded = expanded.contains(&entry.rel_path);
+        row = row.push(
+            widget::button::text(if is_expanded { "▾" } else { "▸" })
+                .on_press(Message::ToggleTreeDir(entry.rel_path.clone())),
+        );
+    } else {
+        row = row.push(widget::space::horizontal().width(Length::Fixed(22.0)));
+    }
+    let size_label = if scanning {
+        "…".to_string()
+    } else {
+        sizes
+            .get(entry.rel_path.as_str())
+            .map(|bytes| cli::human_size(*bytes))
+            .unwrap_or_else(|| "?".to_string())
+    };
+    let toggle_message = if excluded && !has_exact {
+        None
+    } else {
+        Some(Message::TreeExclude {
+            rel_path: entry.rel_path.clone(),
+            is_dir: entry.is_dir,
+        })
+    };
+    let max_name_chars = 26usize.saturating_sub(depth * 2).max(10);
+    let display_name = truncate(&entry.name, max_name_chars);
+    let state_label = if excluded {
+        if has_exact {
+            format!("✓ {}", fl!("filters-tree-excluded"))
+        } else {
+            fl!("filters-tree-excluded-pattern")
+        }
+    } else {
+        fl!("filters-tree-exclude")
+    };
+    let state_badge: Element<_> = widget::container(widget::text::caption(state_label))
+        .class(if excluded && has_exact {
+            cosmic::theme::Container::Secondary
+        } else {
+            cosmic::theme::Container::Secondary
+        })
+        .padding([2, 6])
+        .into();
+    let content = widget::row::with_capacity(4)
+        .spacing(5)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(
+            widget::icon::from_name(if entry.is_dir {
+                "folder-symbolic"
+            } else {
+                "text-x-generic-symbolic"
+            })
+            .size(18)
+            .icon(),
+        )
+        .push(widget::text::body(display_name).width(Length::Fill))
+        .push(widget::text::caption(size_label))
+        .push(state_badge);
+    row = row.push(
+        widget::button::custom(content)
+            .width(Length::Fill)
+            .padding([2, 4])
+            .class(cosmic::theme::Button::Text)
+            .on_press_maybe(toggle_message),
+    );
+    let row: Element<'_, Message> = widget::container(row)
+        .width(Length::Fill)
+        .clip(true)
+        .into();
+    let mut column = widget::column::with_capacity(2)
+        .spacing(2)
+        .width(Length::Fill)
+        .push(row);
+    if entry.is_dir && expanded.contains(&entry.rel_path) && !excluded {
+        column = column.push(render_tree(
+            tree_dirs,
+            expanded,
+            patterns,
+            sizes,
+            scanning,
+            &entry.rel_path,
+            depth + 1,
+        ));
+    }
+    column.into()
+}
+
+fn compute_totals(
+    files: &[(Arc<str>, u64)],
+    dirs: &[Arc<str>],
+    patterns: &[String],
+) -> (u64, u64, u64) {
+    if patterns.is_empty() {
+        let total: u64 = files
+            .iter()
+            .map(|(_, size)| *size)
+            .fold(0u64, u64::saturating_add);
+        return (total, 0, total);
+    }
+
+    // Evaluate directory exclusions once, in sorted order so every parent is
+    // processed before its children. A file is excluded when any ancestor
+    // directory is excluded (Duplicacy does not descend into excluded folders).
+    let mut sorted_dirs: Vec<&str> = dirs.iter().map(|dir| dir.as_ref()).collect();
+    sorted_dirs.sort_unstable();
+    let mut dir_excluded: HashMap<&str, bool> = HashMap::with_capacity(sorted_dirs.len());
+    for dir in &sorted_dirs {
+        let dir = *dir;
+        let parent_excluded = match dir.rsplit_once('/') {
+            Some((parent, _)) => dir_excluded.get(parent).copied().unwrap_or(false),
+            None => false,
+        };
+        let excluded = parent_excluded || filters::is_excluded(dir, true, patterns);
+        dir_excluded.insert(dir, excluded);
+    }
+
+    let mut included = 0u64;
+    let mut excluded = 0u64;
+    for (path, size) in files {
+        let dir_excluded_here = match path.rsplit_once('/') {
+            Some((parent, _)) => dir_excluded.get(parent).copied().unwrap_or(false),
+            None => false,
+        };
+        let is_ex = dir_excluded_here || filters::is_excluded(path, false, patterns);
+        if is_ex {
+            excluded = excluded.saturating_add(*size);
+        } else {
+            included = included.saturating_add(*size);
+        }
+    }
+    (included, excluded, included.saturating_add(excluded))
+}
+
+fn scan_sizes(
+    root: &Path,
+    cancel: Arc<AtomicBool>,
+    scanned: Arc<AtomicU64>,
+) -> Result<
+    (
+        HashMap<Arc<str>, u64>,
+        Vec<(Arc<str>, u64)>,
+        Vec<Arc<str>>,
+    ),
+    String,
+> {
+    if !root.is_dir() {
+        return Err(format!("{} is not a folder", root.display()));
+    }
+    let mut sizes = HashMap::new();
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    let total = walk_sizes(root, "", &mut sizes, &mut files, &mut dirs, &cancel, &scanned);
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Scan cancelled".into());
+    }
+    sizes.insert(Arc::from(""), total);
+    Ok((sizes, files, dirs))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_sizes(
+    dir: &Path,
+    rel: &str,
+    sizes: &mut HashMap<Arc<str>, u64>,
+    files: &mut Vec<(Arc<str>, u64)>,
+    dirs: &mut Vec<Arc<str>>,
+    cancel: &Arc<AtomicBool>,
+    scanned: &Arc<AtomicU64>,
+) -> u64 {
+    if cancel.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for item in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return total;
+        }
+        scanned.fetch_add(1, Ordering::Relaxed);
+        let name = item.file_name().to_string_lossy().to_string();
+        if name == ".duplicacy" {
+            continue;
+        }
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        let rel_path = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let key: Arc<str> = Arc::from(rel_path.as_str());
+        let size = if file_type.is_dir() {
+            dirs.push(key.clone());
+            walk_sizes(
+                &item.path(),
+                &rel_path,
+                sizes,
+                files,
+                dirs,
+                cancel,
+                scanned,
+            )
+        } else if file_type.is_file() {
+            let len = item.metadata().map(|meta| meta.len()).unwrap_or(0);
+            files.push((key.clone(), len));
+            len
+        } else {
+            match std::fs::metadata(item.path()) {
+                Ok(meta) if meta.is_file() => {
+                    let len = meta.len();
+                    files.push((key.clone(), len));
+                    len
+                }
+                _ => 0,
+            }
+        };
+        sizes.insert(key, size);
+        total += size;
+    }
+    total
+}
+
+fn runtime_log_prefs_normalized(prefs_path: &Path, store: &Store, snapshot_id: &str) {
+    eprintln!(
+        "duplicacy-gui: updated {} to storage “{}” ({}) for backup ID “{}”",
+        prefs_path.display(),
+        store.storage_name,
+        store.url,
+        snapshot_id
+    );
+}
+
+#[cfg(test)]
+mod totals_tests {
+    use super::*;
+
+    #[test]
+    fn excluding_directory_subtracts_its_whole_subtree() {
+        let files = vec![
+            (Arc::from(".cache/a"), 10u64),
+            (Arc::from(".cargo/b"), 7u64),
+            (Arc::from(".local/share/c"), 20u64),
+            (Arc::from("keep.txt"), 5u64),
+        ];
+        let dirs = vec![
+            Arc::from(".cache"),
+            Arc::from(".cargo"),
+            Arc::from(".local"),
+            Arc::from(".local/share"),
+        ];
+        let patterns: Vec<String> = pattern_names(["- .cache/", "-.cargo/", "-.local/"]);
+        let (included, excluded, total) = compute_totals(&files, &dirs, &patterns);
+        assert_eq!((included, excluded, total), (5, 37, 42));
+    }
+
+    fn pattern_names<const N: usize>(items: [&str; N]) -> Vec<String> {
+        items.into_iter().map(|s| s.replace(' ', "")).collect()
+    }
+
+    #[test]
+    fn empty_patterns_include_everything_in_totals() {
+        let files = vec![(Arc::from(".cache/a"), 10u64), (Arc::from("keep.txt"), 5u64)];
+        let dirs = vec![Arc::from(".cache")];
+        let (included, excluded, total) = compute_totals(&files, &dirs, &[]);
+        assert_eq!((included, excluded, total), (15, 0, 15));
+    }
 }
