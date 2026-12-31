@@ -1,6 +1,7 @@
 //! Persistent history of completed jobs for the Home page.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 const MAX_RECORDS: usize = 200;
@@ -66,6 +67,66 @@ pub fn push_run(runs: &mut Vec<RunRecord>, record: RunRecord) {
     }
 }
 
+fn quoted_names(title: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut rest = title;
+    while let Some(start) = rest.find('“') {
+        rest = &rest[start + '“'.len_utf8()..];
+        let Some(end) = rest.find('”') else {
+            break;
+        };
+        names.push(&rest[..end]);
+        rest = &rest[end + '”'.len_utf8()..];
+    }
+    names
+}
+
+fn is_orphan(
+    run: &RunRecord,
+    task_ids: &BTreeSet<String>,
+    task_labels: &BTreeSet<String>,
+    store_ids: &BTreeSet<String>,
+    store_labels: &BTreeSet<String>,
+) -> bool {
+    if let Some(task_id) = &run.task_id {
+        return !task_ids.contains(task_id);
+    }
+    if let Some(store_id) = &run.store_id {
+        return !store_ids.contains(store_id);
+    }
+    // Legacy records written before task_id/store_id were stored: match the
+    // quoted names in the title against current tasks and stores.
+    let names = quoted_names(&run.title);
+    if names.is_empty() {
+        return false;
+    }
+    !names
+        .iter()
+        .any(|name| task_labels.contains(*name) || store_labels.contains(*name))
+}
+
+/// Remove records belonging to deleted tasks or stores. Returns true if any
+/// records were removed.
+pub fn prune_orphans(
+    runs: &mut Vec<RunRecord>,
+    task_ids: &BTreeSet<String>,
+    task_labels: &BTreeSet<String>,
+    store_ids: &BTreeSet<String>,
+    store_labels: &BTreeSet<String>,
+) -> bool {
+    let before = runs.len();
+    runs.retain(|run| {
+        !is_orphan(
+            run,
+            task_ids,
+            task_labels,
+            store_ids,
+            store_labels,
+        )
+    });
+    runs.len() != before
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,6 +141,62 @@ mod tests {
             task_id: None,
             store_id: None,
         }
+    }
+
+    #[test]
+    fn prunes_records_for_deleted_tasks_and_legacy_titles() {
+        let mut runs = vec![
+            RunRecord {
+                finished_at: 1,
+                title: "Back up “testTOO”".into(),
+                kind: "Backup".into(),
+                status: RunStatus::Failed,
+                detail: "No files".into(),
+                task_id: None,
+                store_id: None,
+            },
+            RunRecord {
+                finished_at: 2,
+                title: "Back up “home”".into(),
+                kind: "Backup".into(),
+                status: RunStatus::Success,
+                detail: "Done".into(),
+                task_id: None,
+                store_id: None,
+            },
+            RunRecord {
+                finished_at: 3,
+                title: "Remove backup target “old” from “T630”".into(),
+                kind: "Delete".into(),
+                status: RunStatus::Success,
+                detail: "Done".into(),
+                task_id: None,
+                store_id: None,
+            },
+            RunRecord {
+                finished_at: 4,
+                title: "Back up “deleted”".into(),
+                kind: "Backup".into(),
+                status: RunStatus::Failed,
+                detail: "Failed".into(),
+                task_id: Some("missing-task".into()),
+                store_id: None,
+            },
+        ];
+        let task_ids = BTreeSet::from(["home-id".to_string()]);
+        let task_labels = BTreeSet::from(["home".to_string(), "1040g11-home".to_string()]);
+        let store_ids = BTreeSet::from(["store-id".to_string()]);
+        let store_labels = BTreeSet::from(["T630".to_string(), "t630".to_string()]);
+        assert!(prune_orphans(
+            &mut runs,
+            &task_ids,
+            &task_labels,
+            &store_ids,
+            &store_labels
+        ));
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().any(|run| run.title == "Back up “home”"));
+        assert!(runs.iter().any(|run| run.title.contains("T630")));
     }
 
     #[test]

@@ -514,6 +514,7 @@ impl cosmic::Application for AppModel {
         for error in startup_errors {
             runtime::log_line(&app.runtime, LogKind::Error, error);
         }
+        app.prune_orphan_history();
         app.load_usage_cache();
 
         let cli_probe = app.refresh_cli();
@@ -2364,17 +2365,7 @@ impl AppModel {
                         runtime.last_error_store_id = None;
                     }
                 }
-                let before_history = self.history.len();
-                self.history.retain(|run| run.store_id.as_deref() != Some(id.as_str()));
-                if self.history.len() != before_history {
-                    if let Err(error) = history::save_history(&self.history) {
-                        runtime::log_line(
-                            &self.runtime,
-                            LogKind::Error,
-                            format!("Could not save run history: {error}"),
-                        );
-                    }
-                }
+                self.prune_orphan_history();
                 self.invalidate_usage(&id, true);
                 self.pending_usage.remove(&id);
                 self.usage_refreshing.remove(&id);
@@ -2408,18 +2399,7 @@ impl AppModel {
                         .queue
                         .retain(|job| job.task_id.as_deref() != Some(id.as_str()));
                 }
-                let before_history = self.history.len();
-                self.history
-                    .retain(|run| run.task_id.as_deref() != Some(id.as_str()));
-                if self.history.len() != before_history {
-                    if let Err(error) = history::save_history(&self.history) {
-                        runtime::log_line(
-                            &self.runtime,
-                            LogKind::Error,
-                            format!("Could not save run history: {error}"),
-                        );
-                    }
-                }
+                self.prune_orphan_history();
                 let save = self.save_config_toast();
                 let toast = self.toast(fl!("task-removed-toast"));
                 Task::batch([save, toast])
@@ -3084,6 +3064,43 @@ impl AppModel {
     // ------------------------------------------------------------------
     // Usage graphs
     // ------------------------------------------------------------------
+
+    fn prune_orphan_history(&mut self) {
+        let task_ids: BTreeSet<String> = self.config.tasks.iter().map(|task| task.id.clone()).collect();
+        let task_labels: BTreeSet<String> = self
+            .config
+            .tasks
+            .iter()
+            .flat_map(|task| [task.name.clone(), task.snapshot_id.clone()])
+            .collect();
+        let store_ids: BTreeSet<String> = self.config.stores.iter().map(|store| store.id.clone()).collect();
+        let store_labels: BTreeSet<String> = self
+            .config
+            .stores
+            .iter()
+            .flat_map(|store| [store.name.clone(), store.storage_name.clone()])
+            .collect();
+        if history::prune_orphans(
+            &mut self.history,
+            &task_ids,
+            &task_labels,
+            &store_ids,
+            &store_labels,
+        ) {
+            if let Err(error) = history::save_history(&self.history) {
+                runtime::log_line(
+                    &self.runtime,
+                    LogKind::Error,
+                    format!("Could not save run history: {error}"),
+                );
+            }
+            runtime::log_line(
+                &self.runtime,
+                LogKind::Info,
+                "Removed history entries for deleted tasks or stores",
+            );
+        }
+    }
 
     fn load_usage_cache(&mut self) {
         for store in &self.config.stores {
