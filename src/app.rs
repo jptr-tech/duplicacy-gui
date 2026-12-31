@@ -23,7 +23,7 @@ use crate::views;
 use crate::welcome::{self, Welcome, WelcomeMessage, WelcomeStep};
 use cosmic::Application;
 use cosmic::app::Task;
-use cosmic::iced::{Alignment, Length, Subscription, widget::text_editor, window};
+use cosmic::iced::{Alignment, Length, Subscription, mouse, widget::text_editor, window};
 use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, icon, menu, nav_bar};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1302,8 +1302,12 @@ impl cosmic::Application for AppModel {
             }
             Message::EditFilters(id) => return self.open_filters_editor(&id),
             Message::FiltersAction(action) => {
+                let before = self.filters_content.text();
                 self.filters_content.perform(action);
-                return self.refresh_filters_totals();
+                if self.filters_content.text() != before {
+                    return self.refresh_filters_totals();
+                }
+                Task::none()
             }
             Message::FiltersQuickAdd(index) => {
                 if let Some((_, additions)) = FILTER_PRESETS.get(index) {
@@ -1321,8 +1325,10 @@ impl cosmic::Application for AppModel {
                 Task::none()
             }
             Message::TreeExclude { rel_path, is_dir } => {
-                self.toggle_tree_exclude(&rel_path, is_dir);
-                return self.refresh_filters_totals();
+                if self.toggle_tree_exclude(&rel_path, is_dir) {
+                    return self.refresh_filters_totals();
+                }
+                Task::none()
             }
             Message::SaveFilters => return self.save_filters(),
             Message::FiltersScanFinished => Task::none(),
@@ -4229,10 +4235,16 @@ impl AppModel {
                 .filters_sizes
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            sizes.desired_patterns = patterns.clone();
             if sizes.scanning || sizes.error.is_some() {
                 return Task::none();
             }
+            // Avoid rescanning totals when the effective patterns did not
+            // actually change (for example a cursor/focus action or a click
+            // that did not alter any filter rule).
+            if !sizes.totals_scanning && sizes.desired_patterns == patterns {
+                return Task::none();
+            }
+            sizes.desired_patterns = patterns.clone();
             let files = sizes.files.clone();
             let dirs = sizes.dirs.clone();
             sizes.totals_generation = sizes.totals_generation.wrapping_add(1);
@@ -4294,11 +4306,14 @@ impl AppModel {
         }
     }
 
-    fn toggle_tree_exclude(&mut self, rel_path: &str, is_dir: bool) {
+    fn toggle_tree_exclude(&mut self, rel_path: &str, is_dir: bool) -> bool {
         let current = self.filters_content.text();
-        let pattern = filters::exact_exclude(rel_path, is_dir);
-        let (next, _added) = filters::toggle_exact_pattern(&current, &pattern);
+        let (next, _excluded) = filters::toggle_tree_entry(&current, rel_path, is_dir);
+        if next == current {
+            return false;
+        }
         self.filters_content = text_editor::Content::with_text(&next);
+        true
     }
 
     fn save_filters(&mut self) -> Task<Message> {
@@ -4929,25 +4944,8 @@ fn render_tree_entry<'a>(
     let excluded = filters::is_excluded(&entry.rel_path, entry.is_dir, patterns);
     let exact = filters::exact_exclude(&entry.rel_path, entry.is_dir);
     let has_exact = filters::has_exact_pattern(patterns, &exact);
+    let is_expanded = expanded.contains(&entry.rel_path);
 
-    let mut row = widget::row::with_capacity(6)
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-    if depth > 0 {
-        row = row.push(
-            widget::space::horizontal().width(Length::Fixed(depth as f32 * 14.0)),
-        );
-    }
-    if entry.is_dir && !excluded {
-        let is_expanded = expanded.contains(&entry.rel_path);
-        row = row.push(
-            widget::button::text(if is_expanded { "▾" } else { "▸" })
-                .on_press(Message::ToggleTreeDir(entry.rel_path.clone())),
-        );
-    } else {
-        row = row.push(widget::space::horizontal().width(Length::Fixed(22.0)));
-    }
     let size_label = if scanning {
         "…".to_string()
     } else {
@@ -4955,14 +4953,6 @@ fn render_tree_entry<'a>(
             .get(entry.rel_path.as_str())
             .map(|bytes| cli::human_size(*bytes))
             .unwrap_or_else(|| "?".to_string())
-    };
-    let toggle_message = if excluded && !has_exact {
-        None
-    } else {
-        Some(Message::TreeExclude {
-            rel_path: entry.rel_path.clone(),
-            is_dir: entry.is_dir,
-        })
     };
     let max_name_chars = 26usize.saturating_sub(depth * 2).max(10);
     let display_name = truncate(&entry.name, max_name_chars);
@@ -4977,13 +4967,47 @@ fn render_tree_entry<'a>(
     };
     let state_badge: Element<_> = widget::container(widget::text::caption(state_label))
         .class(if excluded && has_exact {
-            cosmic::theme::Container::Secondary
+            cosmic::theme::Container::Primary
         } else {
             cosmic::theme::Container::Secondary
         })
         .padding([2, 6])
         .into();
-    let content = widget::row::with_capacity(4)
+
+    let mut row = widget::row::with_capacity(3)
+        .spacing(0)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    if depth > 0 {
+        row = row.push(
+            widget::space::horizontal().width(Length::Fixed(depth as f32 * 14.0)),
+        );
+    }
+
+    if entry.is_dir && !excluded {
+        // Dedicated, generous arrow target. It is a sibling of the body
+        // target, not nested inside it, and only ever expands/collapses.
+        let arrow_content = widget::container(
+            widget::text::body(if is_expanded { "▾" } else { "▸" }),
+        )
+        .width(Length::Fixed(40.0))
+        .height(Length::Fixed(32.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center);
+        row = row.push(
+            widget::mouse_area(arrow_content)
+                .on_release(Message::ToggleTreeDir(entry.rel_path.clone()))
+                .interaction(mouse::Interaction::Pointer),
+        );
+    } else {
+        row = row.push(
+            widget::space::horizontal()
+                .width(Length::Fixed(40.0))
+                .height(Length::Fixed(32.0)),
+        );
+    }
+
+    let body_content = widget::row::with_capacity(5)
         .spacing(5)
         .align_y(Alignment::Center)
         .width(Length::Fill)
@@ -4999,13 +5023,20 @@ fn render_tree_entry<'a>(
         .push(widget::text::body(display_name).width(Length::Fill))
         .push(widget::text::caption(size_label))
         .push(state_badge);
+    let body = widget::container(body_content)
+        .width(Length::Fill)
+        .height(Length::Fixed(32.0))
+        .align_y(Alignment::Center)
+        .padding([0, 4]);
     row = row.push(
-        widget::button::custom(content)
-            .width(Length::Fill)
-            .padding([2, 4])
-            .class(cosmic::theme::Button::Text)
-            .on_press_maybe(toggle_message),
+        widget::mouse_area(body)
+            .on_release(Message::TreeExclude {
+                rel_path: entry.rel_path.clone(),
+                is_dir: entry.is_dir,
+            })
+            .interaction(mouse::Interaction::Pointer),
     );
+
     let row: Element<'_, Message> = widget::container(row)
         .width(Length::Fill)
         .clip(true)
@@ -5014,7 +5045,7 @@ fn render_tree_entry<'a>(
         .spacing(2)
         .width(Length::Fill)
         .push(row);
-    if entry.is_dir && expanded.contains(&entry.rel_path) && !excluded {
+    if entry.is_dir && is_expanded && !excluded {
         column = column.push(render_tree(
             tree_dirs,
             expanded,

@@ -100,30 +100,22 @@ pub fn exact_exclude(rel_path: &str, is_dir: bool) -> String {
     }
 }
 
+/// The exact include pattern used to override a broader exclude rule.
+pub fn exact_include(rel_path: &str, is_dir: bool) -> String {
+    let clean = rel_path.trim_matches('/');
+    if is_dir {
+        format!("+{clean}/")
+    } else {
+        format!("+{clean}")
+    }
+}
+
 fn join_lines(lines: &[String]) -> String {
     let mut out = lines.join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
     out
-}
-
-/// Add or remove an exact exclude line. Returns the new file content and
-/// whether the pattern is now present.
-pub fn toggle_exact_pattern(text: &str, pattern: &str) -> (String, bool) {
-    let target = pattern.trim();
-    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-    if let Some(index) = lines.iter().position(|line| line.trim() == target) {
-        lines.remove(index);
-        (join_lines(&lines), false)
-    } else {
-        // Drop trailing empty lines before appending so we don't accumulate blanks.
-        while lines.last().is_some_and(|line| line.trim().is_empty()) {
-            lines.pop();
-        }
-        lines.push(target.to_string());
-        (join_lines(&lines), true)
-    }
 }
 
 /// Append preset patterns that are not already present.
@@ -145,6 +137,54 @@ pub fn append_patterns(text: &str, additions: &[&str]) -> String {
 /// The exact line for a tree entry, if the filters contain it.
 pub fn has_exact_pattern(patterns: &[String], pattern: &str) -> bool {
     patterns.iter().any(|line| line == pattern)
+}
+
+fn insert_before_first_pattern(lines: &mut Vec<String>, line: String) {
+    let index = lines
+        .iter()
+        .position(|existing| {
+            let trimmed = existing.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#')
+        })
+        .unwrap_or(lines.len());
+    lines.insert(index, line);
+}
+
+/// Toggle the exclusion state of a tree entry. Returns the updated filters
+/// text and whether the entry is excluded afterwards.
+pub fn toggle_tree_entry(text: &str, rel_path: &str, is_dir: bool) -> (String, bool) {
+    let exclude = exact_exclude(rel_path, is_dir);
+    let include = exact_include(rel_path, is_dir);
+    let patterns = pattern_lines(text);
+    let excluded = is_excluded(rel_path, is_dir, &patterns);
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+
+    if excluded {
+        if lines.iter().any(|line| line.trim() == exclude) {
+            lines.retain(|line| line.trim() != exclude);
+        } else {
+            lines.retain(|line| line.trim() != include);
+            insert_before_first_pattern(&mut lines, include);
+        }
+    } else if lines.iter().any(|line| line.trim() == include) {
+        lines.retain(|line| line.trim() != include);
+        let remaining = pattern_lines(&join_lines(&lines));
+        if !is_excluded(rel_path, is_dir, &remaining) {
+            while lines.last().is_some_and(|line| line.trim().is_empty()) {
+                lines.pop();
+            }
+            lines.push(exclude);
+        }
+    } else {
+        while lines.last().is_some_and(|line| line.trim().is_empty()) {
+            lines.pop();
+        }
+        lines.push(exclude);
+    }
+
+    let next = join_lines(&lines);
+    let after = pattern_lines(&next);
+    (next, is_excluded(rel_path, is_dir, &after))
 }
 
 /// Checks for common mistakes in a filter file.
@@ -200,14 +240,22 @@ mod tests {
     }
 
     #[test]
-    fn exact_toggle_round_trip() {
-        let (text, added) = toggle_exact_pattern("# comment\n-*.cache/\n", "-docs/secret/");
-        assert!(added);
-        assert!(text.contains("-docs/secret/"));
-        let (text2, added2) = toggle_exact_pattern(&text, "-docs/secret/");
-        assert!(!added2);
-        assert!(!text2.contains("-docs/secret/"));
-        assert!(text2.contains("-*.cache/"));
+    fn tree_toggle_overrides_and_restores_pattern_excludes() {
+        let (text, excluded) = toggle_tree_entry("", "docs", true);
+        assert!(excluded);
+        assert_eq!(text, "-docs/\n");
+
+        let (text, excluded) = toggle_tree_entry(&text, "docs", true);
+        assert!(!excluded);
+        assert_eq!(text, "");
+
+        let (text, excluded) = toggle_tree_entry("-*.cache/\n", ".cache", true);
+        assert!(!excluded);
+        assert_eq!(text, "+.cache/\n-*.cache/\n");
+
+        let (text, excluded) = toggle_tree_entry(&text, ".cache", true);
+        assert!(excluded);
+        assert_eq!(text, "-*.cache/\n");
     }
 
     #[test]
