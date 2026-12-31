@@ -111,44 +111,52 @@ pub fn view(app: &AppModel) -> Element<'_, Message> {
                     .width(Length::Fill),
                 );
             } else {
-                cli_card = cli_card
-                    .push(widget::text::title3(fl!("welcome-cli-missing-title")))
-                    .push(widget::text::body(fl!("welcome-cli-missing-body")));
-                if let Some(error) = &app.cli_download_error {
-                    cli_card = cli_card.push(crate::views::error_box(error.as_str()));
-                }
-                let mut cli_actions = widget::row::with_capacity(3)
-                    .spacing(10)
-                    .align_y(Alignment::Center);
-                if app.cli_downloading {
-                    cli_actions = cli_actions
-                        .push(widget::indeterminate_circular())
-                        .push(widget::text::body(fl!("welcome-cli-downloading")));
+                if app.cli_downloading || app.cli_download_error.is_none() {
+                    cli_card = cli_card.push(
+                        widget::row::with_capacity(2)
+                            .spacing(10)
+                            .align_y(Alignment::Center)
+                            .push(widget::indeterminate_circular())
+                            .push(
+                                widget::text::body(fl!("welcome-cli-downloading"))
+                                    .width(Length::Fill),
+                            ),
+                    );
+                    cli_card = cli_card.push(widget::text::caption(fl!(
+                        "welcome-cli-not-bundled"
+                    )));
                 } else {
-                    cli_actions = cli_actions.push(
-                        widget::button::suggested(fl!("welcome-cli-download"))
+                    cli_card = cli_card
+                        .push(widget::text::title3(fl!("welcome-cli-missing-title")))
+                        .push(widget::text::body(fl!("welcome-cli-missing-body")));
+                    if let Some(error) = &app.cli_download_error {
+                        cli_card = cli_card.push(crate::views::error_box(error.as_str()));
+                    }
+                    cli_card = cli_card.push(
+                        widget::button::suggested(fl!("welcome-cli-retry"))
                             .on_press(Message::DownloadCli),
                     );
-                }
-                cli_card = cli_card.push(cli_actions);
-                cli_card = cli_card.push(widget::text::caption(fl!("welcome-cli-not-bundled")));
-                cli_card = cli_card.push(
-                    widget::row::with_capacity(3)
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                        .push(
-                            widget::text_input(
-                                fl!("welcome-cli-path-placeholder"),
-                                app.cli_path_input.as_str(),
+                    cli_card = cli_card.push(widget::text::caption(fl!(
+                        "welcome-cli-not-bundled"
+                    )));
+                    cli_card = cli_card.push(
+                        widget::row::with_capacity(3)
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .push(
+                                widget::text_input(
+                                    fl!("welcome-cli-path-placeholder"),
+                                    app.cli_path_input.as_str(),
+                                )
+                                .on_input(Message::SetCliPathInput)
+                                .width(Length::Fill),
                             )
-                            .on_input(Message::SetCliPathInput)
-                            .width(Length::Fill),
-                        )
-                        .push(
-                            widget::button::standard(fl!("welcome-cli-use-path"))
-                                .on_press(Message::SaveCliPath),
-                        ),
-                );
+                            .push(
+                                widget::button::standard(fl!("welcome-cli-use-path"))
+                                    .on_press(Message::SaveCliPath),
+                            ),
+                    );
+                }
             }
             content = content.push(
                 widget::container(cli_card)

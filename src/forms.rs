@@ -2,7 +2,7 @@
 
 use crate::config::{
     Frequency, Schedule, Store, Task, compute_next_run, parse_keep_pairs, parse_time,
-    slug_storage_name, weekday_label,
+    weekday_label,
 };
 use crate::fl;
 use crate::views::error_box;
@@ -26,6 +26,7 @@ pub struct TaskForm {
     pub hash: bool,
     pub chunk_idx: usize,
     pub zstd: bool,
+    pub show_advanced: bool,
     pub error: Option<String>,
 }
 
@@ -43,6 +44,7 @@ impl TaskForm {
             hash: false,
             chunk_idx: 0,
             zstd: false,
+            show_advanced: false,
             error: None,
         }
     }
@@ -69,6 +71,7 @@ impl TaskForm {
             hash: task.hash,
             chunk_idx,
             zstd: task.zstd,
+            show_advanced: false,
             error: None,
         }
     }
@@ -77,23 +80,30 @@ impl TaskForm {
         self.editing_id.is_some()
     }
 
-    pub fn suggest_from_path(&mut self) {
+    pub fn suggest_from_path(&mut self, stores: &[Store], existing: &[Task]) {
         let trimmed = self.repo_path.trim().trim_end_matches(['/', '\\']);
-        let Some(base) = Path::new(trimmed)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(str::to_string)
-        else {
+        if trimmed.is_empty() {
             return;
-        };
+        }
+        let path = Path::new(trimmed);
+        let base = folder_label(path);
         if self.name.trim().is_empty() {
             self.name = base.clone();
         }
         if !self.snapshot_touched || self.snapshot_id.trim().is_empty() {
-            self.snapshot_id = slug_storage_name(&base);
+            let base_id = format!("{}-{base}", hostname_slug());
+            self.snapshot_id = unique_snapshot_id(
+                &base_id,
+                self.store_idx,
+                stores,
+                existing,
+                self.editing_id.as_deref(),
+            );
             self.snapshot_touched = false;
         }
     }
+
+
 
     pub fn validate(
         &self,
@@ -194,6 +204,82 @@ impl TaskForm {
     }
 }
 
+fn id_segment(input: &str) -> String {
+    let cleaned: String = input
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() {
+        "backup".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn hostname_slug() -> String {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_default();
+    let short = raw.trim().split('.').next().unwrap_or("");
+    id_segment(short)
+}
+
+fn folder_label(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir() {
+        if path == home {
+            return "home".to_string();
+        }
+    }
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(id_segment)
+        .unwrap_or_else(|| "backup".to_string())
+}
+
+fn unique_snapshot_id(
+    base: &str,
+    store_idx: Option<usize>,
+    stores: &[Store],
+    existing: &[Task],
+    editing_id: Option<&str>,
+) -> String {
+    let store_id = store_idx
+        .and_then(|index| stores.get(index))
+        .map(|store| store.id.as_str());
+    let is_used = |candidate: &str| {
+        existing.iter().any(|task| {
+            Some(task.id.as_str()) != editing_id
+                && task.snapshot_id == candidate
+                && match store_id {
+                    Some(store_id) => task.store_id == store_id,
+                    None => true,
+                }
+        })
+    };
+    if !is_used(base) {
+        return base.to_string();
+    }
+    let mut suffix = 2u32;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if !is_used(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 fn form_field<'a>(
     label: impl Into<std::borrow::Cow<'a, str>> + 'a,
     input: impl Into<Element<'a, TaskFormMessage>>,
@@ -220,116 +306,113 @@ pub fn view_task_form<'a>(form: &'a TaskForm, stores: &'a [Store]) -> Element<'a
     }
 
     content = content.push(form_field(
+        fl!("task-folder"),
+        widget::row::with_capacity(2)
+            .spacing(8)
+            .push(
+                widget::text_input("/home/you/Documents", form.repo_path.as_str())
+                    .on_input(TaskFormMessage::SetRepo)
+                    .width(Length::Fill),
+            )
+            .push(
+                widget::button::standard(fl!("browse"))
+                    .on_press(TaskFormMessage::BrowseRepo),
+            ),
+        None,
+    ));
+
+    content = content.push(form_field(
         fl!("task-name"),
-        widget::text_input("Documents backup", form.name.as_str())
+        widget::text_input("home", form.name.as_str())
             .on_input(TaskFormMessage::SetName)
             .width(Length::Fill),
         None,
     ));
 
-    if editing {
-        let store_name = form
-            .store_idx
-            .and_then(|idx| stores.get(idx))
-            .map(|store| store.name.as_str())
-            .unwrap_or("Unknown store");
-        content = content.push(widget::settings::item::builder(fl!("task-store")).control(
-            widget::text::body(store_name),
-        ));
-        content = content.push(form_field(
-            fl!("task-folder"),
-            widget::row::with_capacity(2)
-                .spacing(8)
-                .push(
-                    widget::text_input("/home/you/Documents", form.repo_path.as_str())
-                        .on_input(TaskFormMessage::SetRepo)
-                        .width(Length::Fill),
-                )
-                .push(
-                    widget::button::standard(fl!("browse"))
-                        .on_press(TaskFormMessage::BrowseRepo),
-                ),
-            Some("Changing the folder re-attaches this task to the store there. A matching .duplicacy folder is adopted, or a new one is created."),
-        ));
-        content = content.push(form_field(
-            fl!("task-backup-id"),
-            widget::text_input("documents", form.snapshot_id.as_str())
-                .on_input(TaskFormMessage::SetSnapshot)
-                .width(Length::Fill),
-            Some("The snapshot ID in the store. Change it if this folder used a different backup ID before."),
-        ));
-    } else {
-        let selected = form.store_idx;
-        content = content.push(form_field(
-            fl!("task-store"),
-            widget::dropdown(
-                stores.iter().map(|store| store.name.clone()).collect::<Vec<_>>(),
-                selected,
-                TaskFormMessage::SetStore,
-            )
-            .width(Length::Fill),
-            Some("The remote or local store this folder is backed up to."),
-        ));
+    content = content.push(
+        widget::button::text(format!(
+            "{} {}",
+            if form.show_advanced { "▾" } else { "▸" },
+            fl!("task-advanced")
+        ))
+        .on_press(TaskFormMessage::ToggleAdvanced),
+    );
 
-        content = content.push(form_field(
-            fl!("task-folder"),
-            widget::row::with_capacity(2)
-                .spacing(8)
-                .push(
-                    widget::text_input("/home/you/Documents", form.repo_path.as_str())
-                        .on_input(TaskFormMessage::SetRepo)
-                        .width(Length::Fill),
+    if form.show_advanced {
+        if editing {
+            let store_name = form
+                .store_idx
+                .and_then(|idx| stores.get(idx))
+                .map(|store| store.name.as_str())
+                .unwrap_or("Unknown store");
+            content = content.push(widget::text::caption(format!(
+                "{}: {store_name}",
+                fl!("task-store")
+            )));
+        } else {
+            content = content.push(form_field(
+                fl!("task-store"),
+                widget::dropdown(
+                    stores
+                        .iter()
+                        .map(|store| store.name.clone())
+                        .collect::<Vec<_>>(),
+                    form.store_idx,
+                    TaskFormMessage::SetStore,
                 )
-                .push(
-                    widget::button::standard(fl!("browse"))
-                        .on_press(TaskFormMessage::BrowseRepo),
-                ),
-            Some("The folder on this computer to back up. A .duplicacy folder will be created inside it."),
-        ));
+                .width(Length::Fill),
+                Some("The remote or local store this folder is backed up to."),
+            ));
+        }
 
         content = content.push(form_field(
             fl!("task-backup-id"),
-            widget::text_input("documents", form.snapshot_id.as_str())
+            widget::text_input("hostname-folder", form.snapshot_id.as_str())
                 .on_input(TaskFormMessage::SetSnapshot)
                 .width(Length::Fill),
-            Some("Also called the snapshot ID. It identifies this folder's backups in the store."),
+            Some("Auto-generated as hostname-folder from the selected folder. Customize it if needed."),
+        ));
+
+        if !editing {
+            content = content.push(form_field(
+                "Chunk size",
+                widget::dropdown(
+                    CHUNK_SIZES.to_vec(),
+                    Some(form.chunk_idx.min(CHUNK_SIZES.len() - 1)),
+                    TaskFormMessage::SetChunk,
+                )
+                .width(Length::Fill),
+                Some("Average chunk size used for deduplication. 4M is a good default."),
+            ));
+            content = content.push(
+                widget::settings::item::builder("Zstandard compression")
+                    .description("Compress chunks with zstd before uploading. Requires Duplicacy 3.3 or newer.")
+                    .control(widget::toggler(form.zstd).on_toggle(TaskFormMessage::SetZstd)),
+            );
+        }
+
+        content = content.push(
+            widget::settings::item::builder(fl!("task-hash"))
+                .description("Detect changed files by content hash instead of size and timestamp.")
+                .control(widget::toggler(form.hash).on_toggle(TaskFormMessage::SetHash)),
+        );
+
+        content = content.push(form_field(
+            fl!("task-tag"),
+            widget::text_input("Optional tag, e.g. daily", form.tag.as_str())
+                .on_input(TaskFormMessage::SetTag)
+                .width(Length::Fill),
+            None,
         ));
 
         content = content.push(form_field(
-            "Chunk size",
-            widget::dropdown(
-                CHUNK_SIZES.to_vec(),
-                Some(form.chunk_idx.min(CHUNK_SIZES.len() - 1)),
-                TaskFormMessage::SetChunk,
-            )
-            .width(Length::Fill),
-            Some("Average chunk size used for deduplication. 4M is a good default."),
+            fl!("task-threads"),
+            widget::text_input("Automatic", form.threads.as_str())
+                .on_input(TaskFormMessage::SetThreads)
+                .width(Length::Fill),
+            None,
         ));
-
-        content = content.push(widget::settings::item::builder("Zstandard compression")
-            .description("Compress chunks with zstd before uploading. Requires Duplicacy 3.3 or newer.")
-            .control(widget::toggler(form.zstd).on_toggle(TaskFormMessage::SetZstd)));
     }
-
-    content = content.push(widget::settings::item::builder(fl!("task-hash"))
-        .description("Detect changed files by content hash instead of size and timestamp.")
-        .control(widget::toggler(form.hash).on_toggle(TaskFormMessage::SetHash)));
-
-    content = content.push(form_field(
-        fl!("task-tag"),
-        widget::text_input("Optional tag, e.g. daily", form.tag.as_str())
-            .on_input(TaskFormMessage::SetTag)
-            .width(Length::Fill),
-        Some("Optional: a tag stored with each snapshot, useful with retention policies."),
-    ));
-
-    content = content.push(form_field(
-        fl!("task-threads"),
-        widget::text_input("Automatic", form.threads.as_str())
-            .on_input(TaskFormMessage::SetThreads)
-            .width(Length::Fill),
-        Some("Optional: number of upload/download threads. Leave empty for automatic."),
-    ));
 
     if let Some(error) = &form.error {
         content = content.push(error_box(error.as_str()));
@@ -364,6 +447,7 @@ pub enum TaskFormMessage {
     SetHash(bool),
     SetChunk(usize),
     SetZstd(bool),
+    ToggleAdvanced,
     Submit,
     Cancel,
 }
@@ -662,4 +746,80 @@ pub enum ScheduleFormMessage {
     SetCheckFiles(bool),
     Submit,
     Cancel,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store() -> Store {
+        Store {
+            id: "store-1".into(),
+            name: "Test".into(),
+            storage_name: "test".into(),
+            url: "/tmp/storage".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn home_folder_snapshot_id_uses_hostname_home() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let stores = vec![test_store()];
+        let mut form = TaskForm::new(1);
+        form.repo_path = home.display().to_string();
+        form.suggest_from_path(&stores, &[]);
+        assert_eq!(form.name, "home");
+        assert_eq!(form.snapshot_id, format!("{}-home", hostname_slug()));
+    }
+
+    #[test]
+    fn regular_folder_name_is_slugified() {
+        let stores = vec![test_store()];
+        let mut form = TaskForm::new(1);
+        form.repo_path = "/tmp/My Documents".into();
+        form.suggest_from_path(&stores, &[]);
+        assert_eq!(form.name, "my-documents");
+        assert!(form.snapshot_id.ends_with("-my-documents"));
+    }
+
+    #[test]
+    fn duplicate_folder_names_get_numeric_suffixes() {
+        let stores = vec![test_store()];
+        let base = format!("{}-test", hostname_slug());
+        let existing = vec![Task {
+            id: "t1".into(),
+            store_id: "store-1".into(),
+            snapshot_id: base.clone(),
+            ..Default::default()
+        }];
+        let mut form = TaskForm::new(1);
+        form.repo_path = "/tmp/a/test".into();
+        form.suggest_from_path(&stores, &existing);
+        assert_eq!(form.snapshot_id, format!("{base}-2"));
+
+        let mut existing2 = existing.clone();
+        existing2.push(Task {
+            id: "t2".into(),
+            store_id: "store-1".into(),
+            snapshot_id: format!("{base}-2"),
+            ..Default::default()
+        });
+        let mut form2 = TaskForm::new(1);
+        form2.repo_path = "/tmp/b/test".into();
+        form2.suggest_from_path(&stores, &existing2);
+        assert_eq!(form2.snapshot_id, format!("{base}-3"));
+
+        // Same folder name in a different store does not collide.
+        let mut other_store = test_store();
+        other_store.id = "store-2".into();
+        let stores2 = vec![test_store(), other_store];
+        let mut form3 = TaskForm::new(2);
+        form3.store_idx = Some(1);
+        form3.repo_path = "/tmp/a/test".into();
+        form3.suggest_from_path(&stores2, &existing2);
+        assert_eq!(form3.snapshot_id, base);
+    }
 }

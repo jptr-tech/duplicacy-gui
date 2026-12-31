@@ -473,14 +473,20 @@ impl cosmic::Application for AppModel {
             runtime::log_line(&app.runtime, LogKind::Error, error);
         }
 
-        let cli_check = app.refresh_cli();
+        let cli_probe = app.refresh_cli();
+        let cli_task = if app.cli.resolved.is_none() {
+            // Automatically fetch the latest official Duplicacy CLI when none is installed.
+            app.download_cli()
+        } else {
+            cli_probe
+        };
         let open = if flags.background {
             Task::none()
         } else {
             app.open_window()
         };
         let title = app.update_title();
-        (app, Task::batch([open, cli_check, title]))
+        (app, Task::batch([open, cli_task, title]))
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
@@ -1139,7 +1145,8 @@ impl cosmic::Application for AppModel {
                         }
                         FolderTarget::TaskRepo => {
                             self.task_form.repo_path = value;
-                            self.task_form.suggest_from_path();
+                            self.task_form
+                                .suggest_from_path(&self.config.stores, &self.config.tasks);
                         }
                         FolderTarget::RestoreDest => {
                             self.restore.destination = value;
@@ -1693,6 +1700,10 @@ impl AppModel {
                 }
                 Task::none()
             }
+            StoreFormMessage::ToggleAdvanced => {
+                self.store_form.show_advanced = !self.store_form.show_advanced;
+                Task::none()
+            }
             StoreFormMessage::ImportBrowse(id) => Self::pick_folder(
                 FolderTarget::ImportDest(id),
                 fl!("store-import-choose-folder"),
@@ -1954,10 +1965,17 @@ impl AppModel {
     fn update_task_form(&mut self, message: TaskFormMessage) -> Task<Message> {
         match message {
             TaskFormMessage::SetName(value) => self.task_form.name = value,
-            TaskFormMessage::SetStore(index) => self.task_form.store_idx = Some(index),
+            TaskFormMessage::SetStore(index) => {
+                self.task_form.store_idx = Some(index);
+                if !self.task_form.snapshot_touched && !self.task_form.repo_path.trim().is_empty() {
+                    self.task_form
+                        .suggest_from_path(&self.config.stores, &self.config.tasks);
+                }
+            }
             TaskFormMessage::SetRepo(value) => {
                 self.task_form.repo_path = value;
-                self.task_form.suggest_from_path();
+                self.task_form
+                    .suggest_from_path(&self.config.stores, &self.config.tasks);
             }
             TaskFormMessage::BrowseRepo => {
                 return Self::pick_folder(FolderTarget::TaskRepo, fl!("task-choose-folder"));
@@ -1971,6 +1989,9 @@ impl AppModel {
             TaskFormMessage::SetHash(value) => self.task_form.hash = value,
             TaskFormMessage::SetChunk(index) => self.task_form.chunk_idx = index,
             TaskFormMessage::SetZstd(value) => self.task_form.zstd = value,
+            TaskFormMessage::ToggleAdvanced => {
+                self.task_form.show_advanced = !self.task_form.show_advanced;
+            }
             TaskFormMessage::Submit => {
                 let task = match self
                     .task_form

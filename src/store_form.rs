@@ -253,6 +253,22 @@ impl Provider {
             Provider::OneDrive => &ONE_FIELDS,
         }
     }
+
+    /// Fields shown in the simple form. Everything else lives under Advanced.
+    pub fn essential_keys(self) -> &'static [&'static str] {
+        match self {
+            Provider::Local | Provider::Sftp | Provider::Custom => &[],
+            Provider::S3 | Provider::S3Compat => &["s3_id", "s3_secret"],
+            Provider::Wasabi => &["wasabi_key", "wasabi_secret"],
+            Provider::B2 => &["b2_id", "b2_key"],
+            Provider::Storj => &["storj_key", "storj_passphrase"],
+            Provider::WebDav => &["webdav_password"],
+            Provider::Samba => &["smb_password"],
+            Provider::Dropbox => &["dropbox_token"],
+            Provider::GDrive => &["gcd_token"],
+            Provider::OneDrive => &["one_token"],
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -287,6 +303,7 @@ pub struct StoreForm {
     pub error: Option<String>,
     pub verifying: bool,
     pub allow_save_anyway: bool,
+    pub show_advanced: bool,
     pub step: StoreFormStep,
 }
 
@@ -300,12 +317,13 @@ impl Default for StoreForm {
             storage_name_touched: false,
             url: String::new(),
             cred_values: BTreeMap::new(),
-            encrypted: true,
+            encrypted: false,
             password: String::new(),
             password_confirm: String::new(),
             error: None,
             verifying: false,
             allow_save_anyway: false,
+            show_advanced: false,
             step: StoreFormStep::Details,
         }
     }
@@ -331,6 +349,7 @@ impl StoreForm {
             error: None,
             verifying: false,
             allow_save_anyway: false,
+            show_advanced: false,
             step: StoreFormStep::Details,
         }
     }
@@ -575,10 +594,45 @@ fn field<'a>(
     column.into()
 }
 
+fn credential_input<'a>(
+    form: &'a StoreForm,
+    cred_field: &'a CredField,
+) -> Element<'a, StoreFormMessage> {
+    let value = form
+        .cred_values
+        .get(cred_field.key)
+        .map(String::as_str)
+        .unwrap_or("");
+    let placeholder = if form.is_editing() && cred_field.secret {
+        "Leave blank to keep saved value"
+    } else {
+        cred_field.placeholder
+    };
+    let input: Element<'a, StoreFormMessage> = if cred_field.secret {
+        widget::secure_input(placeholder, value, None, true)
+            .on_input({
+                let key = cred_field.key.to_string();
+                move |value| StoreFormMessage::SetCred(key.clone(), value)
+            })
+            .width(Length::Fill)
+            .into()
+    } else {
+        widget::text_input(placeholder, value)
+            .on_input({
+                let key = cred_field.key.to_string();
+                move |value| StoreFormMessage::SetCred(key.clone(), value)
+            })
+            .width(Length::Fill)
+            .into()
+    };
+    field(cred_field.label, input, None)
+}
+
 fn view_details(form: &StoreForm) -> Element<'_, StoreFormMessage> {
     use cosmic::iced::Alignment;
     let spacing = cosmic::theme::spacing();
     let editing = form.is_editing();
+    let essential = form.provider.essential_keys();
     let mut content = widget::column::with_capacity(16).spacing(12);
 
     content = content.push(field(
@@ -602,24 +656,8 @@ fn view_details(form: &StoreForm) -> Element<'_, StoreFormMessage> {
         widget::text_input(fl!("store-name-placeholder"), form.name.as_str())
             .on_input(StoreFormMessage::SetName)
             .width(Length::Fill),
-        Some(&form_static_hint(form.provider)),
+        None,
     ));
-
-    if editing {
-        content = content.push(field(
-            fl!("store-storage-name"),
-            widget::text::body(form.storage_name.as_str()),
-            Some("The Duplicacy storage name is fixed once tasks use this store."),
-        ));
-    } else {
-        content = content.push(field(
-            fl!("store-storage-name"),
-            widget::text_input("default", form.storage_name.as_str())
-                .on_input(StoreFormMessage::SetStorageName)
-                .width(Length::Fill),
-            Some("Used for environment variable names like DUPLICACY_<NAME>_PASSWORD. Must be unique."),
-        ));
-    }
 
     let url_input: Element<_> = if form.provider == Provider::Local {
         widget::row::with_capacity(2)
@@ -640,64 +678,24 @@ fn view_details(form: &StoreForm) -> Element<'_, StoreFormMessage> {
             .width(Length::Fill)
             .into()
     };
-    content = content.push(field(
-        fl!("store-url"),
-        url_input,
-        Some(form.provider.url_hint()),
-    ));
+    content = content.push(field(fl!("store-url"), url_input, None));
 
+    // Essential provider credentials stay in the simple form (e.g. S3 keys),
+    // while optional/advanced ones live under Advanced settings.
     for cred_field in form.provider.cred_fields() {
-        let value = form
-            .cred_values
-            .get(cred_field.key)
-            .map(String::as_str)
-            .unwrap_or("");
-        let placeholder = if form.is_editing() && cred_field.secret {
-            "Leave blank to keep saved value"
-        } else {
-            cred_field.placeholder
-        };
-        let input: Element<_> = if cred_field.secret {
-            widget::secure_input(placeholder, value, None, true)
-                .on_input({
-                    let key = cred_field.key.to_string();
-                    move |value| StoreFormMessage::SetCred(key.clone(), value)
-                })
-                .width(Length::Fill)
-                .into()
-        } else {
-            widget::text_input(placeholder, value)
-                .on_input({
-                    let key = cred_field.key.to_string();
-                    move |value| StoreFormMessage::SetCred(key.clone(), value)
-                })
-                .width(Length::Fill)
-                .into()
-        };
-        content = content.push(field(cred_field.label, input, None));
-    }
-
-    if form.provider == Provider::Sftp {
-        content = content.push(widget::text::caption(fl!("store-sftp-hint")));
+        if essential.contains(&cred_field.key) {
+            content = content.push(credential_input(form, cred_field));
+        }
     }
 
     if editing {
         content = content.push(widget::text::caption(fl!("store-edit-password-note")));
-    }
-
-    let mut encrypt_row = widget::row::with_capacity(2)
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .push(widget::text::body(fl!("store-encrypt")).width(Length::Fill))
-        .push(widget::Space::new().width(0).height(0));
-    if !editing {
-        encrypt_row = widget::row::with_capacity(2)
+    } else {
+        let encrypt_row = widget::row::with_capacity(2)
             .spacing(12)
             .align_y(Alignment::Center)
             .push(widget::text::body(fl!("store-encrypt")).width(Length::Fill))
             .push(widget::toggler(form.encrypted).on_toggle(StoreFormMessage::SetEncrypted));
-    }
-    if !editing {
         content = content.push(encrypt_row);
     }
 
@@ -727,6 +725,45 @@ fn view_details(form: &StoreForm) -> Element<'_, StoreFormMessage> {
         ));
     }
 
+    content = content.push(
+        widget::button::text(format!(
+            "{} {}",
+            if form.show_advanced { "▾" } else { "▸" },
+            fl!("store-advanced")
+        ))
+        .on_press(StoreFormMessage::ToggleAdvanced),
+    );
+
+    if form.show_advanced {
+        if editing {
+            content = content.push(field(
+                fl!("store-storage-name"),
+                widget::text::body(form.storage_name.as_str()),
+                Some("The Duplicacy storage name is fixed once tasks use this store."),
+            ));
+        } else {
+            content = content.push(field(
+                fl!("store-storage-name"),
+                widget::text_input("default", form.storage_name.as_str())
+                    .on_input(StoreFormMessage::SetStorageName)
+                    .width(Length::Fill),
+                Some("Used for environment variable names like DUPLICACY_<NAME>_PASSWORD. Must be unique."),
+            ));
+        }
+
+        for cred_field in form.provider.cred_fields() {
+            if !essential.contains(&cred_field.key) {
+                content = content.push(credential_input(form, cred_field));
+            }
+        }
+
+        content = content.push(widget::text::caption(form_static_hint(form.provider)));
+        content = content.push(widget::text::caption(form.provider.url_hint()));
+        if form.provider == Provider::Sftp {
+            content = content.push(widget::text::caption(fl!("store-sftp-hint")));
+        }
+    }
+
     if let Some(error) = &form.error {
         content = content.push(error_box(error.as_str()));
     }
@@ -752,12 +789,7 @@ fn view_details(form: &StoreForm) -> Element<'_, StoreFormMessage> {
         verify_button.on_press(StoreFormMessage::Verify)
     });
     actions = actions.push(
-        widget::button::standard(if editing {
-            fl!("cancel")
-        } else {
-            fl!("cancel")
-        })
-        .on_press(StoreFormMessage::Cancel),
+        widget::button::standard(fl!("cancel")).on_press(StoreFormMessage::Cancel),
     );
     if form.allow_save_anyway && !form.verifying {
         actions = actions.push(
@@ -877,6 +909,7 @@ pub enum StoreFormMessage {
     ImportDestination(String, String),
     ImportBrowse(String),
     ImportUseHome(String),
+    ToggleAdvanced,
     ImportConfirm,
     ImportSkip,
     ImportBack,

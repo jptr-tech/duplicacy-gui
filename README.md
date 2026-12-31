@@ -8,12 +8,15 @@ nothing is hidden from you.
 
 ## Features
 
-- **Friendly onboarding** — connect a store first, and if the store already contains
-  Duplicacy backups you are prompted to import them as tasks.
+- **Friendly onboarding** — the latest official Duplicacy CLI is downloaded automatically;
+  connecting a store is a short form (Storage URL, store name, optional encryption) with
+  everything else under **Advanced settings**; if the store already contains Duplicacy
+  backups you are prompted to import them as tasks.
 - **Stores** — local disks, SFTP, Amazon S3, S3-compatible storage, Wasabi, Backblaze B2,
   Storj, WebDAV, Samba, Dropbox, Google Drive, OneDrive, or any custom Duplicacy URL.
-- **Tasks** — choose a folder to back up to a store, with optional snapshot tag, thread
-  count, content-hash change detection, chunk size, and zstd compression.
+- **Tasks** — just pick a folder and a task name; the backup ID is auto-generated as
+  `<hostname>-<folder>` (e.g. `1040g11-home`). The store, backup ID, tag, threads, hash
+  detection, chunk size, and zstd compression live under **Advanced settings**.
 - **Excludes & filters** — an interactive folder tree lets you expand directories and click
   Exclude on files or folders, alongside an editable pattern list (Duplicacy wildcard and
   regex syntax) with quick-add presets for caches, Trash, node_modules, .git, and temp files.
