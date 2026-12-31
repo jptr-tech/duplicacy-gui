@@ -1,18 +1,60 @@
-//! Persistent application configuration (stored with cosmic-config).
+//! Persistent application configuration, stored as JSON under the XDG config dir.
 
-use cosmic::cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
 pub const APP_ID: &str = "tech.jptr.duplicacy-gui";
 
-#[derive(Debug, Clone, CosmicConfigEntry, PartialEq)]
-#[version = 1]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Config {
     pub onboarded: bool,
     pub stores: Vec<Store>,
     pub tasks: Vec<Task>,
     pub schedules: Vec<Schedule>,
     pub settings: AppSettings,
+}
+
+/// App-specific config directory inside this process's XDG_CONFIG_HOME.
+/// Native builds resolve to ~/.config/tech.jptr.duplicacy-gui; Flatpak builds
+/// resolve to ~/.var/app/tech.jptr.duplicacy-gui/config/tech.jptr.duplicacy-gui.
+pub fn config_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(APP_ID)
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.json")
+}
+
+/// Load the app config, returning a default config and an error message when
+/// the existing file could not be read or parsed.
+pub fn load_config() -> (Config, Option<String>) {
+    let path = config_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Config>(&text) {
+            Ok(config) => (config, None),
+            Err(error) => (
+                Config::default(),
+                Some(format!("Could not parse {}: {error}", path.display())),
+            ),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+        Err(error) => (
+            Config::default(),
+            Some(format!("Could not read {}: {error}", path.display())),
+        ),
+    }
+}
+
+pub fn save_config_file(config: &Config) -> Result<(), String> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(config).map_err(|error| error.to_string())?;
+    std::fs::write(&path, json).map_err(|error| format!("Could not write {}: {error}", path.display()))
 }
 
 impl Default for Config {

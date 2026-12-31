@@ -15,7 +15,7 @@
     "--socket=ssh-auth",
     "--device=dri",
     "--filesystem=host",
-    "--filesystem=xdg-config/cosmic",
+    "--filesystem=xdg-config/cosmic:ro",
     "--talk-name=org.kde.StatusNotifierWatcher",
     "--talk-name=org.freedesktop.Notifications",
     "--talk-name=com.system76.CosmicSettingsDaemon",

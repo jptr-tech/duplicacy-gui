@@ -78,13 +78,16 @@ than `Cargo.lock`.
   transparency and theme modes resolve inside the sandbox.
 - It requests `--filesystem=host` because a backup tool must be able to read the folders
   you choose and write `.duplicacy` metadata next to them, wherever they live.
-- The CLI downloaded at runtime lives inside the app's sandbox data directory. Repos,
-  schedules, and settings also live inside the sandbox (`~/.var/app/tech.jptr.duplicacy-gui/`).
+- Flatpak state is isolated in the app's sandbox: configuration and credentials live under
+  `~/.var/app/tech.jptr.duplicacy-gui/config/` (`tech.jptr.duplicacy-gui/config.json` and
+  `duplicacy-gui/secrets.json`), and the downloaded CLI plus activity logs live under
+  `~/.var/app/tech.jptr.duplicacy-gui/data/duplicacy-gui/`. The native build keeps its own
+  copy under `~/.config/` and `~/.local/share/`.
 - Start on login uses the XDG Background portal.
 
 ## Where data lives (non-Flatpak)
 
-- App configuration (cosmic-config): `~/.config/cosmic/tech.jptr.duplicacy-gui/v1/`
+- App configuration: `~/.config/tech.jptr.duplicacy-gui/config.json`
 - Credentials: `~/.config/duplicacy-gui/secrets.json` (file mode 0600; never written into
   your repositories — passed to the CLI through `DUPLICACY_*` environment variables)
 - Managed CLI: `~/.local/share/duplicacy-gui/bin/duplicacy`
@@ -99,7 +102,7 @@ for the same storage URL and backup ID are adopted without running `init`.
 - `src/app.rs` — application model, messages, update logic, jobs, restore/task/schedule flows
 - `src/cli.rs` — CLI resolution, GitHub release download, command execution and output parsing
 - `src/runtime.rs` — active job, queue, and transparent activity log
-- `src/config.rs` — cosmic-config schema, env-var mapping, schedule time calculations
+- `src/config.rs` — JSON config schema, env-var mapping, schedule time calculations
 - `src/secrets.rs` — 0600 credential store
 - `src/store_form.rs`, `src/forms.rs`, `src/views.rs`, `src/welcome.rs` — UI
 - `src/tray.rs` — StatusNotifier tray indicator (`ksni`)

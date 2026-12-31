@@ -21,7 +21,6 @@ use crate::views;
 use crate::welcome::{self, Welcome, WelcomeMessage, WelcomeStep};
 use cosmic::Application;
 use cosmic::app::Task;
-use cosmic::cosmic_config::{self, CosmicConfigEntry};
 use cosmic::iced::{Alignment, Length, Subscription, widget::text_editor, window};
 use cosmic::prelude::*;
 use cosmic::widget::{self, about::About, icon, menu, nav_bar};
@@ -323,7 +322,6 @@ pub struct AppModel {
     about: About,
     nav: nav_bar::Model,
     pub(crate) config: Config,
-    config_handler: Option<cosmic_config::Config>,
     secrets: Secrets,
     pub(crate) runtime: Arc<Mutex<Runtime>>,
     pub(crate) cli: CliState,
@@ -367,23 +365,10 @@ impl cosmic::Application for AppModel {
 
     fn init(core: cosmic::Core, flags: Flags) -> (Self, Task<Message>) {
         let mut startup_errors: Vec<String> = Vec::new();
-        let config_handler = match cosmic_config::Config::new(Self::APP_ID, Config::VERSION) {
-            Ok(handler) => Some(handler),
-            Err(error) => {
-                startup_errors.push(format!("Could not open app config: {error}"));
-                None
-            }
-        };
-        let config = match config_handler.as_ref().map(Config::get_entry) {
-            Some(Ok(config)) => config,
-            Some(Err((errors, config))) => {
-                for error in errors {
-                    startup_errors.push(format!("Could not load part of app config: {error}"));
-                }
-                config
-            }
-            None => Config::default(),
-        };
+        let (config, config_error) = crate::config::load_config();
+        if let Some(error) = config_error {
+            startup_errors.push(error);
+        }
         let secrets = Secrets::load();
         let cli_path_input = config.settings.cli_path.clone();
         let welcome = Welcome {
@@ -439,7 +424,6 @@ impl cosmic::Application for AppModel {
             about,
             nav,
             config,
-            config_handler,
             secrets,
             runtime: Arc::new(Mutex::new(Runtime::default())),
             cli: CliState::default(),
@@ -479,10 +463,8 @@ impl cosmic::Application for AppModel {
             &app.runtime,
             LogKind::Info,
             format!(
-                "Config dir: {} · secrets: {} · data dir: {}",
-                cosmic_config::get_config_dir()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "unavailable".into()),
+                "Config: {} · secrets: {} · data dir: {}",
+                crate::config::config_path().display(),
                 crate::secrets::secrets_path_display(),
                 cli::app_data_dir().display()
             ),
@@ -1239,24 +1221,17 @@ impl AppModel {
     }
 
     fn save_config(&mut self) -> Result<(), String> {
-        if let Some(handler) = &self.config_handler {
-            self.config
-                .write_entry(handler)
-                .map_err(|error| error.to_string())
-        } else {
-            Ok(())
-        }
+        crate::config::save_config_file(&self.config)
     }
 
     fn save_config_toast(&mut self) -> Task<Message> {
         match self.save_config() {
             Ok(()) => Task::none(),
             Err(error) => {
-                let config_dir = cosmic_config::get_config_dir()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| "unavailable".into());
+                let config_path = crate::config::config_path();
                 self.toast_error(format!(
-                    "Could not save settings: {error} (config dir: {config_dir})"
+                    "Could not save settings: {error} (config file: {})",
+                    config_path.display()
                 ))
             }
         }
