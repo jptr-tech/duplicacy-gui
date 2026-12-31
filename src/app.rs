@@ -623,6 +623,8 @@ impl cosmic::Application for AppModel {
         if restore_active {
             row = row.push(
                 widget::button::destructive(fl!("restore-cancel"))
+                    .height(Length::Fixed(24.0))
+                    .padding([0, 10])
                     .on_press(Message::CancelRestore),
             );
         }
