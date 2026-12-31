@@ -28,9 +28,14 @@ build-release *args:
 check:
     cargo check
 
-# Remove Cargo build artifacts.
+# Remove Cargo build artifacts and stale Flatpak build trees.
 clean:
     cargo clean
+    rm -rf .flatpak-builder/build .flatpak-builder/build-dir
+
+# Remove all Flatpak builder state, including downloads and cache.
+clean-flatpak-all:
+    rm -rf .flatpak-builder
 
 # Regenerate the Flatpak Cargo dependency manifest from Cargo.lock.
 flatpak-cargo-sources:
