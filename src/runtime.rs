@@ -3,8 +3,8 @@
 use crate::cli::{self, CliCommand, CliRunResult, parse_progress};
 use std::collections::VecDeque;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub struct QueuedJob {
     pub kind: JobKind,
     pub task_id: Option<String>,
     pub store_id: Option<String>,
+    pub scheduled: bool,
     pub cmd: CliCommand,
 }
 
@@ -75,26 +76,85 @@ pub struct Runtime {
     pub last_success_at: Option<i64>,
 }
 
+const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_LOG_ARCHIVES: usize = 2;
+const MAX_LOG_LINE_CHARS: usize = 2000;
+
+static LOG_FILE_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn log_file_path() -> PathBuf {
     cli::app_data_dir().join("logs").join("activity.log")
 }
 
-fn append_log_file(line: &str) {
-    let path = log_file_path();
+fn archived_log_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".{index}"));
+    path.with_file_name(name)
+}
+
+fn rotate_log_if_needed(path: &Path) {
+    let size = match std::fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(_) => return,
+    };
+    if size < MAX_LOG_FILE_BYTES {
+        return;
+    }
+
+    let _ = std::fs::remove_file(archived_log_path(path, MAX_LOG_ARCHIVES));
+    for index in (1..MAX_LOG_ARCHIVES).rev() {
+        let from = archived_log_path(path, index);
+        let to = archived_log_path(path, index + 1);
+        if from.exists() {
+            let _ = std::fs::rename(from, to);
+        }
+    }
+    let _ = std::fs::rename(path, archived_log_path(path, 1));
+}
+
+fn append_log_file_to(path: &Path, line: &str) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let _guard = LOG_FILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    rotate_log_if_needed(path);
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)
+        .open(path)
     {
         let _ = writeln!(file, "{line}");
     }
 }
 
+fn append_log_file(line: &str) {
+    append_log_file_to(&log_file_path(), line);
+}
+
+fn truncate_log_text(text: &str) -> String {
+    let mut chars = text.char_indices();
+    if let Some((index, _)) = chars.nth(MAX_LOG_LINE_CHARS) {
+        let omitted = text.chars().count() - MAX_LOG_LINE_CHARS;
+        format!("{}… [{omitted} more chars]", &text[..index])
+    } else {
+        text.to_string()
+    }
+}
+
+fn is_verbose_output(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("Packed ")
+        || trimmed.contains(" is confirmed to exist")
+        || trimmed.starts_with("All chunks referenced by snapshot ")
+}
+
 pub fn log_line(rt: &Arc<Mutex<Runtime>>, kind: LogKind, text: impl Into<String>) {
-    let text = text.into();
+    let text = truncate_log_text(&text.into());
     let now = chrono::Local::now();
     let at = now.format("%H:%M:%S").to_string();
     if let Ok(mut runtime) = rt.lock() {
@@ -119,9 +179,28 @@ pub fn log_line(rt: &Arc<Mutex<Runtime>>, kind: LogKind, text: impl Into<String>
     }
 }
 
-/// Run a read-only or setup command with full logging (command, env names,
-/// working directory, and every output line).
+/// Run a read-only or setup command, logging its command line, working
+/// directory, and non-verbose output lines.
 pub async fn run_adhoc(cmd: &CliCommand, rt: Arc<Mutex<Runtime>>, title: &str) -> CliRunResult {
+    run_adhoc_inner(cmd, rt, title, true).await
+}
+
+/// Like [`run_adhoc`], but omits all output lines from the activity log, for
+/// commands such as `duplicacy list -files` whose output can be very large.
+pub async fn run_adhoc_quiet(
+    cmd: &CliCommand,
+    rt: Arc<Mutex<Runtime>>,
+    title: &str,
+) -> CliRunResult {
+    run_adhoc_inner(cmd, rt, title, false).await
+}
+
+async fn run_adhoc_inner(
+    cmd: &CliCommand,
+    rt: Arc<Mutex<Runtime>>,
+    title: &str,
+    log_output: bool,
+) -> CliRunResult {
     log_line(&rt, LogKind::Command, format!("$ {}", cmd.display()));
     if !cmd.env.is_empty() {
         log_line(
@@ -132,10 +211,29 @@ pub async fn run_adhoc(cmd: &CliCommand, rt: Arc<Mutex<Runtime>>, title: &str) -
     }
     log_line(&rt, LogKind::Info, format!("  in: {}", cmd.cwd.display()));
     let rt_for_line = rt.clone();
+    let omitted = Arc::new(AtomicUsize::new(0));
+    let omitted_for_line = omitted.clone();
     let result = cli::run_streaming(cmd, move |line| {
-        log_line(&rt_for_line, LogKind::Output, line);
+        if !log_output || is_verbose_output(line) {
+            omitted_for_line.fetch_add(1, Ordering::Relaxed);
+        } else {
+            log_line(&rt_for_line, LogKind::Output, line);
+        }
     })
     .await;
+    let omitted = if log_output {
+        omitted.load(Ordering::Relaxed)
+    } else {
+        result.lines.len()
+    };
+    if omitted > 0 {
+        let label = if log_output {
+            "verbose output lines omitted"
+        } else {
+            "output lines not logged"
+        };
+        log_line(&rt, LogKind::Info, format!("  ({omitted} {label})"));
+    }
     if result.success {
         log_line(&rt, LogKind::Success, format!("✓ {title}"));
     } else {
@@ -194,6 +292,8 @@ pub async fn run_job(
     log_line(&rt, LogKind::Info, format!("  in: {}", cmd.cwd.display()));
 
     let rt_for_line = rt.clone();
+    let omitted = Arc::new(AtomicUsize::new(0));
+    let omitted_for_line = omitted.clone();
     let result = cli::run_streaming_cancellable(cmd, move |line| {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
@@ -206,9 +306,22 @@ pub async fn run_job(
                 }
             }
         }
-        log_line(&rt_for_line, LogKind::Output, line);
+        if is_verbose_output(line) {
+            omitted_for_line.fetch_add(1, Ordering::Relaxed);
+        } else {
+            log_line(&rt_for_line, LogKind::Output, line);
+        }
     }, Some(cancel))
     .await;
+
+    let omitted = omitted.load(Ordering::Relaxed);
+    if omitted > 0 {
+        log_line(
+            &rt,
+            LogKind::Info,
+            format!("  ({omitted} verbose output lines omitted)"),
+        );
+    }
 
     let finished_at = cli::now_epoch();
     if result.cancelled {
@@ -244,5 +357,57 @@ pub async fn run_job(
         cancelled: result.cancelled,
         lines: result.lines,
         finished_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_very_long_log_lines() {
+        assert_eq!(truncate_log_text("short line"), "short line");
+        let long = "x".repeat(MAX_LOG_LINE_CHARS + 5);
+        let truncated = truncate_log_text(&long);
+        assert!(truncated.ends_with("… [5 more chars]"));
+    }
+
+    #[test]
+    fn filters_verbose_duplicacy_output() {
+        assert!(is_verbose_output("Packed some/file (1234)"));
+        assert!(is_verbose_output(
+            "Chunk abcdef is confirmed to exist"
+        ));
+        assert!(is_verbose_output(
+            "All chunks referenced by snapshot home at revision 1 exist"
+        ));
+        assert!(!is_verbose_output("Storage set to sftp://example/repo"));
+    }
+
+    #[test]
+    fn rotates_log_at_limit_and_keeps_two_archives() {
+        let dir = std::env::temp_dir().join(format!(
+            "duplicacy-gui-log-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("activity.log");
+
+        for marker in ["one", "two", "three"] {
+            std::fs::write(&path, marker).unwrap();
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(MAX_LOG_FILE_BYTES).unwrap();
+            append_log_file_to(&path, marker);
+        }
+
+        assert!(std::fs::read_to_string(&path).unwrap().contains("three"));
+        assert!(archived_log_path(&path, 1).exists());
+        assert!(archived_log_path(&path, 2).exists());
+        assert!(!archived_log_path(&path, 3).exists());
+        assert!(std::fs::read_to_string(archived_log_path(&path, 2))
+            .unwrap()
+            .starts_with("two"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

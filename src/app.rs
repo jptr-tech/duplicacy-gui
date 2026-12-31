@@ -2530,6 +2530,9 @@ impl AppModel {
         if schedule.run_check {
             jobs.push(self.job_check(&schedule.task_id, schedule.check_files)?);
         }
+        for job in &mut jobs {
+            job.scheduled = true;
+        }
         Ok(jobs)
     }
 
@@ -2918,7 +2921,7 @@ impl AppModel {
                 cwd: scratch,
                 env,
             };
-            let result = runtime::run_adhoc(&cmd, rt, "List files in snapshot").await;
+            let result = runtime::run_adhoc_quiet(&cmd, rt, "List files in snapshot").await;
             let outcome = if result.success {
                 let files = cli::parse_files(&result.lines);
                 Ok(RestoreTree::from_files(&files))
@@ -3025,6 +3028,7 @@ impl AppModel {
             kind: JobKind::Restore,
             task_id: matching_task_id,
             store_id: Some(store.id.clone()),
+                scheduled: false,
             cmd: CliCommand {
                 program: resolved.path,
                 args,
@@ -3470,6 +3474,7 @@ impl AppModel {
                 kind: JobKind::Prune { second_pass: false },
                 task_id: None,
                 store_id: Some(store.id.clone()),
+                scheduled: false,
                 cmd: CliCommand {
                     program: program.clone(),
                     args: first_args,
@@ -3482,6 +3487,7 @@ impl AppModel {
                 kind: JobKind::Prune { second_pass: true },
                 task_id: None,
                 store_id: Some(store.id.clone()),
+                scheduled: false,
                 cmd: CliCommand {
                     program,
                     args: second_args,
@@ -3529,6 +3535,7 @@ impl AppModel {
                 kind: JobKind::DeleteBackup { second_pass: false },
                 task_id: None,
                 store_id: Some(store.id.clone()),
+                scheduled: false,
                 cmd: CliCommand {
                     program: program.clone(),
                     args: first_args,
@@ -3541,6 +3548,7 @@ impl AppModel {
                 kind: JobKind::DeleteBackup { second_pass: true },
                 task_id: None,
                 store_id: Some(store.id.clone()),
+                scheduled: false,
                 cmd: CliCommand {
                     program,
                     args: second_args,
@@ -3587,6 +3595,7 @@ impl AppModel {
             kind: JobKind::DeleteBackup { second_pass },
             task_id: None,
             store_id: Some(store.id.clone()),
+                scheduled: false,
             cmd,
         }))
     }
@@ -3773,6 +3782,7 @@ impl AppModel {
             kind: JobKind::InitTask,
             task_id: Some(task.id.clone()),
             store_id: Some(store.id.clone()),
+                scheduled: false,
             cmd: CliCommand {
                 program,
                 args,
@@ -3821,6 +3831,7 @@ impl AppModel {
             kind: JobKind::Backup,
             task_id: Some(task.id.clone()),
             store_id: Some(store.id.clone()),
+                scheduled: false,
             cmd: CliCommand {
                 program,
                 args,
@@ -3854,6 +3865,7 @@ impl AppModel {
             kind: JobKind::Check,
             task_id: Some(task.id.clone()),
             store_id: Some(store.id.clone()),
+                scheduled: false,
             cmd: CliCommand {
                 program,
                 args,
@@ -3897,6 +3909,7 @@ impl AppModel {
                 kind: JobKind::Prune { second_pass: false },
                 task_id: Some(task.id.clone()),
                 store_id: Some(store.id.clone()),
+                scheduled: false,
                 cmd: CliCommand {
                     program: program.clone(),
                     args: first_args,
@@ -3909,6 +3922,7 @@ impl AppModel {
                 kind: JobKind::Prune { second_pass: true },
                 task_id: Some(task.id.clone()),
                 store_id: Some(store.id.clone()),
+                scheduled: false,
                 cmd: CliCommand {
                     program,
                     args: second_args,
@@ -4168,7 +4182,28 @@ impl AppModel {
         ) {
             if let Some(store_id) = outcome.job.store_id.clone() {
                 self.invalidate_usage(&store_id, true);
-                if self.nav.active_data::<Page>() == Some(&Page::Stores) && !self.welcome.active {
+                if !outcome.job.scheduled
+                    && matches!(
+                        self.nav.active_data::<Page>(),
+                        Some(&Page::Stores) | Some(&Page::Home)
+                    )
+                    && !self.welcome.active
+                {
+                    tasks.push(self.load_store_usage(store_id));
+                }
+            }
+        }
+
+        if outcome.job.scheduled {
+            if let Some(store_id) = outcome.job.store_id.clone() {
+                let more_scheduled_for_store = {
+                    let runtime = self.lock_runtime();
+                    runtime.queue.iter().any(|job| {
+                        job.scheduled && job.store_id.as_deref() == Some(store_id.as_str())
+                    })
+                };
+                if !more_scheduled_for_store {
+                    self.invalidate_usage(&store_id, true);
                     tasks.push(self.load_store_usage(store_id));
                 }
             }
