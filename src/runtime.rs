@@ -73,6 +73,8 @@ pub struct Runtime {
     pub log: Vec<LogEntry>,
     pub log_seq: u64,
     pub last_error: Option<String>,
+    pub last_error_task_id: Option<String>,
+    pub last_error_store_id: Option<String>,
     pub last_success_at: Option<i64>,
 }
 

@@ -2356,6 +2356,25 @@ impl AppModel {
                     return self.toast(fl!("store-in-use-toast"));
                 }
                 self.config.stores.retain(|store| store.id != id);
+                {
+                    let mut runtime = self.lock_runtime();
+                    if runtime.last_error_store_id.as_deref() == Some(id.as_str()) {
+                        runtime.last_error = None;
+                        runtime.last_error_task_id = None;
+                        runtime.last_error_store_id = None;
+                    }
+                }
+                let before_history = self.history.len();
+                self.history.retain(|run| run.store_id.as_deref() != Some(id.as_str()));
+                if self.history.len() != before_history {
+                    if let Err(error) = history::save_history(&self.history) {
+                        runtime::log_line(
+                            &self.runtime,
+                            LogKind::Error,
+                            format!("Could not save run history: {error}"),
+                        );
+                    }
+                }
                 self.invalidate_usage(&id, true);
                 self.pending_usage.remove(&id);
                 self.usage_refreshing.remove(&id);
@@ -2378,6 +2397,29 @@ impl AppModel {
             ConfirmAction::RemoveTask(id) => {
                 self.config.tasks.retain(|task| task.id != id);
                 self.config.schedules.retain(|schedule| schedule.task_id != id);
+                {
+                    let mut runtime = self.lock_runtime();
+                    if runtime.last_error_task_id.as_deref() == Some(id.as_str()) {
+                        runtime.last_error = None;
+                        runtime.last_error_task_id = None;
+                        runtime.last_error_store_id = None;
+                    }
+                    runtime
+                        .queue
+                        .retain(|job| job.task_id.as_deref() != Some(id.as_str()));
+                }
+                let before_history = self.history.len();
+                self.history
+                    .retain(|run| run.task_id.as_deref() != Some(id.as_str()));
+                if self.history.len() != before_history {
+                    if let Err(error) = history::save_history(&self.history) {
+                        runtime::log_line(
+                            &self.runtime,
+                            LogKind::Error,
+                            format!("Could not save run history: {error}"),
+                        );
+                    }
+                }
                 let save = self.save_config_toast();
                 let toast = self.toast(fl!("task-removed-toast"));
                 Task::batch([save, toast])
@@ -3980,13 +4022,22 @@ impl AppModel {
     }
 
     fn on_job_done(&mut self, outcome: JobOutcome) -> Task<Message> {
+        let task_was_removed = outcome
+            .job
+            .task_id
+            .as_ref()
+            .is_some_and(|id| self.config.task(id).is_none());
         {
             let mut runtime = self.lock_runtime();
             runtime.active = None;
-            if outcome.cancelled {
+            if outcome.cancelled || task_was_removed {
                 runtime.last_error = None;
+                runtime.last_error_task_id = None;
+                runtime.last_error_store_id = None;
             } else if outcome.success {
                 runtime.last_error = None;
+                runtime.last_error_task_id = None;
+                runtime.last_error_store_id = None;
                 runtime.last_success_at = Some(outcome.finished_at);
             } else {
                 runtime.last_error = Some(format!(
@@ -3994,6 +4045,8 @@ impl AppModel {
                     outcome.job.title,
                     tail_text(&outcome.lines.join("\n"), 1)
                 ));
+                runtime.last_error_task_id = outcome.job.task_id.clone();
+                runtime.last_error_store_id = outcome.job.store_id.clone();
             }
         }
 
@@ -4160,20 +4213,24 @@ impl AppModel {
             let line = tail_text(&detail, 1);
             line.chars().take(200).collect()
         };
-        let record = RunRecord {
-            finished_at: outcome.finished_at,
-            title: outcome.job.title.clone(),
-            kind: run_kind.to_string(),
-            status: run_status,
-            detail: run_detail,
-        };
-        history::push_run(&mut self.history, record);
-        if let Err(error) = history::save_history(&self.history) {
-            runtime::log_line(
-                &self.runtime,
-                LogKind::Error,
-                format!("Could not save run history: {error}"),
-            );
+        if !task_was_removed {
+            let record = RunRecord {
+                finished_at: outcome.finished_at,
+                title: outcome.job.title.clone(),
+                kind: run_kind.to_string(),
+                status: run_status,
+                detail: run_detail,
+                task_id: outcome.job.task_id.clone(),
+                store_id: outcome.job.store_id.clone(),
+            };
+            history::push_run(&mut self.history, record);
+            if let Err(error) = history::save_history(&self.history) {
+                runtime::log_line(
+                    &self.runtime,
+                    LogKind::Error,
+                    format!("Could not save run history: {error}"),
+                );
+            }
         }
 
         if matches!(

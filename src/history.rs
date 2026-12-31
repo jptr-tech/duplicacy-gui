@@ -20,6 +20,10 @@ pub struct RunRecord {
     pub kind: String,
     pub status: RunStatus,
     pub detail: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub store_id: Option<String>,
 }
 
 pub fn history_path() -> PathBuf {
@@ -73,6 +77,8 @@ mod tests {
             kind: "Backup".to_string(),
             status: RunStatus::Success,
             detail: "Completed".to_string(),
+            task_id: None,
+            store_id: None,
         }
     }
 
