@@ -495,7 +495,18 @@ impl cosmic::Application for AppModel {
 
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
         self.nav.activate(id);
-        self.update_title()
+        let title = self.update_title();
+        if self.nav.active_data::<Page>() == Some(&Page::Restore)
+            && !self.welcome.active
+            && self.restore.store_id.is_none()
+        {
+            if let Some(store_id) = self.config.stores.first().map(|store| store.id.clone()) {
+                self.restore.reset_for_store(Some(store_id.clone()));
+                let load = self.load_store_backups(store_id);
+                return Task::batch([title, load]);
+            }
+        }
+        title
     }
 
     fn header_start(&self) -> Vec<Element<'_, Message>> {
@@ -2152,6 +2163,9 @@ impl AppModel {
                     return self.toast(fl!("store-in-use-toast"));
                 }
                 self.config.stores.retain(|store| store.id != id);
+                if self.restore.store_id.as_deref() == Some(id.as_str()) {
+                    self.restore = RestoreState::default();
+                }
                 self.secrets.remove(&id);
                 if let Err(error) = self.secrets.save() {
                     return self.toast_error(format!(
@@ -2166,9 +2180,6 @@ impl AppModel {
             ConfirmAction::RemoveTask(id) => {
                 self.config.tasks.retain(|task| task.id != id);
                 self.config.schedules.retain(|schedule| schedule.task_id != id);
-                if self.restore.task_id.as_deref() == Some(id.as_str()) {
-                    self.restore.reset_for_task(None, String::new());
-                }
                 let save = self.save_config_toast();
                 let toast = self.toast(fl!("task-removed-toast"));
                 Task::batch([save, toast])
@@ -2311,42 +2322,62 @@ impl AppModel {
 
     fn update_restore(&mut self, message: RestoreMessage) -> Task<Message> {
         match message {
-            RestoreMessage::SelectTask(task_id) => {
-                let destination = self
-                    .config
-                    .task(&task_id)
-                    .map(|task| task.repo_path.clone())
-                    .unwrap_or_default();
-                self.restore.reset_for_task(Some(task_id.clone()), destination);
-                return self.load_snapshots(task_id);
+            RestoreMessage::SelectStore(store_id) => {
+                self.restore.reset_for_store(Some(store_id.clone()));
+                return self.load_store_backups(store_id);
             }
-            RestoreMessage::SelectTaskIndex(index) => {
-                let ready: Vec<String> = self
-                    .config
-                    .tasks
-                    .iter()
-                    .filter(|task| !task.init_pending && task.setup_error.is_none())
-                    .map(|task| task.id.clone())
-                    .collect();
-                if let Some(task_id) = ready.get(index).cloned() {
-                    return self
-                        .update_restore(RestoreMessage::SelectTask(task_id));
+            RestoreMessage::SelectStoreIndex(index) => {
+                if let Some(store_id) = self.config.stores.get(index).map(|store| store.id.clone()) {
+                    return self.update_restore(RestoreMessage::SelectStore(store_id));
+                }
+            }
+            RestoreMessage::RefreshStoreBackups => {
+                if let Some(store_id) = self.restore.store_id.clone() {
+                    self.restore.reset_for_snapshot(None, String::new());
+                    return self.load_store_backups(store_id);
+                }
+            }
+            RestoreMessage::SelectSnapshotId(snapshot_id) => {
+                let Some(store_id) = self.restore.store_id.clone() else {
+                    return Task::none();
+                };
+                let destination = self.default_restore_destination(&store_id, &snapshot_id);
+                self.restore
+                    .reset_for_snapshot(Some(snapshot_id.clone()), destination);
+                return self.load_snapshots(store_id, snapshot_id);
+            }
+            RestoreMessage::SelectSnapshotIdIndex(index) => {
+                let snapshot_id = match &self.restore.snapshot_ids {
+                    LoadState::Loaded(ids) => ids.get(index).cloned(),
+                    _ => None,
+                };
+                if let Some(snapshot_id) = snapshot_id {
+                    return self.update_restore(RestoreMessage::SelectSnapshotId(snapshot_id));
                 }
             }
             RestoreMessage::RefreshSnapshots => {
-                if let Some(task_id) = self.restore.task_id.clone() {
+                if let (Some(store_id), Some(snapshot_id)) = (
+                    self.restore.store_id.clone(),
+                    self.restore.snapshot_id.clone(),
+                ) {
+                    self.restore.snapshots = LoadState::Idle;
                     self.restore.selected_revision = None;
                     self.restore.files = LoadState::Idle;
                     self.restore.selected_files.clear();
-                    return self.load_snapshots(task_id);
+                    self.restore.error = None;
+                    return self.load_snapshots(store_id, snapshot_id);
                 }
             }
             RestoreMessage::SelectRevision(revision) => {
-                if let Some(task_id) = self.restore.task_id.clone() {
+                if let (Some(store_id), Some(snapshot_id)) = (
+                    self.restore.store_id.clone(),
+                    self.restore.snapshot_id.clone(),
+                ) {
                     self.restore.selected_revision = Some(revision);
                     self.restore.selected_files.clear();
                     self.restore.files = LoadState::Idle;
-                    return self.load_files(task_id, revision);
+                    self.restore.error = None;
+                    return self.load_files(store_id, snapshot_id, revision);
                 }
             }
             RestoreMessage::SelectRevisionIndex(index) => {
@@ -2385,8 +2416,23 @@ impl AppModel {
             RestoreMessage::SetIgnoreOwner(value) => self.restore.ignore_owner = value,
             RestoreMessage::SetThreads(value) => self.restore.threads = value,
             RestoreMessage::StartRestore => return self.start_restore(),
-            RestoreMessage::SnapshotsLoaded { task_id, result } => {
-                if self.restore.task_id.as_deref() != Some(task_id.as_str()) {
+            RestoreMessage::StoreBackupsLoaded { store_id, result } => {
+                if self.restore.store_id.as_deref() != Some(store_id.as_str()) {
+                    return Task::none();
+                }
+                self.restore.snapshot_ids = match result {
+                    Ok(ids) => LoadState::Loaded(ids),
+                    Err(error) => LoadState::Error(error),
+                };
+            }
+            RestoreMessage::SnapshotsLoaded {
+                store_id,
+                snapshot_id,
+                result,
+            } => {
+                if self.restore.store_id.as_deref() != Some(store_id.as_str())
+                    || self.restore.snapshot_id.as_deref() != Some(snapshot_id.as_str())
+                {
                     return Task::none();
                 }
                 match result {
@@ -2395,19 +2441,20 @@ impl AppModel {
                         self.restore.snapshots = LoadState::Loaded(snapshots);
                         if let Some(revision) = latest {
                             self.restore.selected_revision = Some(revision);
-                            let task_id = task_id.clone();
-                            return self.load_files(task_id, revision);
+                            return self.load_files(store_id, snapshot_id, revision);
                         }
                     }
                     Err(error) => self.restore.snapshots = LoadState::Error(error),
                 }
             }
             RestoreMessage::FilesLoaded {
-                task_id,
+                store_id,
+                snapshot_id,
                 revision,
                 result,
             } => {
-                if self.restore.task_id.as_deref() == Some(task_id.as_str())
+                if self.restore.store_id.as_deref() == Some(store_id.as_str())
+                    && self.restore.snapshot_id.as_deref() == Some(snapshot_id.as_str())
                     && self.restore.selected_revision == Some(revision)
                 {
                     self.restore.files = match result {
@@ -2420,73 +2467,147 @@ impl AppModel {
         Task::none()
     }
 
-    fn load_snapshots(&mut self, task_id: String) -> Task<Message> {
-        let Some(task) = self.config.task(&task_id).cloned() else {
+    fn default_restore_destination(&self, store_id: &str, snapshot_id: &str) -> String {
+        if let Some(task) = self
+            .config
+            .tasks
+            .iter()
+            .find(|task| task.store_id == store_id && task.snapshot_id == snapshot_id)
+        {
+            return task.repo_path.clone();
+        }
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        home.join("Restore")
+            .join(crate::store_form::safe_folder_name(snapshot_id))
+            .display()
+            .to_string()
+    }
+
+    fn load_store_backups(&mut self, store_id: String) -> Task<Message> {
+        let Some(store) = self.config.store(&store_id).cloned() else {
+            self.restore.snapshot_ids = LoadState::Error(fl!("task-store-missing"));
             return Task::none();
         };
-        let Some(store) = self.config.store(&task.store_id).cloned() else {
+        let Some(resolved) = self.cli.resolved.clone() else {
+            self.restore.snapshot_ids = LoadState::Error(fl!("store-need-cli"));
+            return Task::none();
+        };
+        self.restore.snapshot_ids = LoadState::Loading;
+        self.restore.error = None;
+        let rt = self.runtime.clone();
+        let env = env_for_store(&store, &self.secrets.get(&store.id));
+        cosmic::task::future(async move {
+            let probe_repo = cli::probe_repo_dir();
+            let _ = std::fs::create_dir_all(probe_repo.join(".duplicacy"));
+            let mut args = vec!["-background".to_string(), "info".to_string()];
+            if store.encrypted {
+                args.push("-e".into());
+            }
+            args.push("-repository".into());
+            args.push(probe_repo.display().to_string());
+            args.push("-storage-name".into());
+            args.push(store.storage_name.clone());
+            args.push(store.url.clone());
+            let cmd = CliCommand {
+                program: resolved.path,
+                args,
+                cwd: probe_repo,
+                env,
+            };
+            let result = runtime::run_adhoc(&cmd, rt, "List backups in store").await;
+            let outcome = if result.success {
+                let info = cli::parse_storage_info(&result);
+                if let Some(error) = info.error {
+                    Err(tail_text(&error, 8))
+                } else if !info.initialized {
+                    Ok(Vec::new())
+                } else {
+                    let mut ids = info.snapshot_ids;
+                    ids.sort();
+                    ids.dedup();
+                    Ok(ids)
+                }
+            } else {
+                Err(tail_text(&result.text(), 8))
+            };
+            Message::Restore(RestoreMessage::StoreBackupsLoaded {
+                store_id,
+                result: outcome,
+            })
+        })
+    }
+
+    fn load_snapshots(&mut self, store_id: String, snapshot_id: String) -> Task<Message> {
+        let Some(store) = self.config.store(&store_id).cloned() else {
             self.restore.snapshots = LoadState::Error(fl!("task-store-missing"));
             return Task::none();
         };
-        let Some(resolved) = &self.cli.resolved else {
+        let Some(resolved) = self.cli.resolved.clone() else {
             self.restore.snapshots = LoadState::Error(fl!("store-need-cli"));
             return Task::none();
         };
-        if !Path::new(&task.repo_path).is_dir() {
-            self.restore.snapshots =
-                LoadState::Error(format!("The folder {} does not exist.", task.repo_path));
+        let scratch = restore_scratch_dir(&store, &snapshot_id);
+        if let Err(error) = write_restore_prefs(&scratch, &store, &snapshot_id) {
+            self.restore.snapshots = LoadState::Error(error);
             return Task::none();
         }
         self.restore.snapshots = LoadState::Loading;
         self.restore.selected_revision = None;
         self.restore.files = LoadState::Idle;
-        let program = resolved.path.clone();
+        self.restore.error = None;
         let rt = self.runtime.clone();
         let env = env_for_store(&store, &self.secrets.get(&store.id));
         cosmic::task::future(async move {
             let cmd = CliCommand {
-                program,
+                program: resolved.path,
                 args: vec![
                     "-background".to_string(),
                     "list".to_string(),
                     "-storage".to_string(),
                     store.storage_name.clone(),
                 ],
-                cwd: PathBuf::from(&task.repo_path),
+                cwd: scratch,
                 env,
             };
-            let result = runtime::run_adhoc(&cmd, rt, "List snapshots").await;
+            let result = runtime::run_adhoc(&cmd, rt, "List revisions").await;
             let outcome = if result.success {
                 Ok(cli::parse_snapshots(&result.lines))
             } else {
                 Err(tail_text(&result.text(), 8))
             };
             Message::Restore(RestoreMessage::SnapshotsLoaded {
-                task_id,
+                store_id,
+                snapshot_id,
                 result: outcome,
             })
         })
     }
 
-    fn load_files(&mut self, task_id: String, revision: u32) -> Task<Message> {
-        let Some(task) = self.config.task(&task_id).cloned() else {
-            return Task::none();
-        };
-        let Some(store) = self.config.store(&task.store_id).cloned() else {
+    fn load_files(
+        &mut self,
+        store_id: String,
+        snapshot_id: String,
+        revision: u32,
+    ) -> Task<Message> {
+        let Some(store) = self.config.store(&store_id).cloned() else {
             self.restore.files = LoadState::Error(fl!("task-store-missing"));
             return Task::none();
         };
-        let Some(resolved) = &self.cli.resolved else {
+        let Some(resolved) = self.cli.resolved.clone() else {
             self.restore.files = LoadState::Error(fl!("store-need-cli"));
             return Task::none();
         };
+        let scratch = restore_scratch_dir(&store, &snapshot_id);
+        if let Err(error) = write_restore_prefs(&scratch, &store, &snapshot_id) {
+            self.restore.files = LoadState::Error(error);
+            return Task::none();
+        }
         self.restore.files = LoadState::Loading;
-        let program = resolved.path.clone();
         let rt = self.runtime.clone();
         let env = env_for_store(&store, &self.secrets.get(&store.id));
         cosmic::task::future(async move {
             let cmd = CliCommand {
-                program,
+                program: resolved.path,
                 args: vec![
                     "-background".to_string(),
                     "list".to_string(),
@@ -2496,7 +2617,7 @@ impl AppModel {
                     "-storage".to_string(),
                     store.storage_name.clone(),
                 ],
-                cwd: PathBuf::from(&task.repo_path),
+                cwd: scratch,
                 env,
             };
             let result = runtime::run_adhoc(&cmd, rt, "List files in snapshot").await;
@@ -2506,7 +2627,8 @@ impl AppModel {
                 Err(tail_text(&result.text(), 8))
             };
             Message::Restore(RestoreMessage::FilesLoaded {
-                task_id,
+                store_id,
+                snapshot_id,
                 revision,
                 result: outcome,
             })
@@ -2515,15 +2637,15 @@ impl AppModel {
 
     fn start_restore(&mut self) -> Task<Message> {
         self.restore.error = None;
-        let Some(task_id) = self.restore.task_id.clone() else {
-            self.restore.error = Some("Choose a task first.".into());
+        let Some(store_id) = self.restore.store_id.clone() else {
+            self.restore.error = Some("Choose a store first.".into());
             return Task::none();
         };
-        let Some(task) = self.config.task(&task_id).cloned() else {
-            self.restore.error = Some("The selected task no longer exists.".into());
+        let Some(snapshot_id) = self.restore.snapshot_id.clone() else {
+            self.restore.error = Some("Choose a backup to restore.".into());
             return Task::none();
         };
-        let Some(store) = self.config.store(&task.store_id).cloned() else {
+        let Some(store) = self.config.store(&store_id).cloned() else {
             self.restore.error = Some(fl!("task-store-missing"));
             return Task::none();
         };
@@ -2531,7 +2653,7 @@ impl AppModel {
             self.restore.error = Some(fl!("restore-no-revision"));
             return Task::none();
         };
-        let Some(resolved) = &self.cli.resolved else {
+        let Some(resolved) = self.cli.resolved.clone() else {
             self.restore.error = Some(fl!("store-need-cli"));
             return Task::none();
         };
@@ -2552,10 +2674,11 @@ impl AppModel {
         };
         let dest_path = PathBuf::from(&destination);
         if let Err(error) = std::fs::create_dir_all(&dest_path) {
-            self.restore.error = Some(format!("Could not create {}: {error}", dest_path.display()));
+            self.restore
+                .error = Some(format!("Could not create {}: {error}", dest_path.display()));
             return Task::none();
         }
-        if let Err(error) = ensure_restore_prefs(&dest_path, &store, &task) {
+        if let Err(error) = ensure_restore_prefs(&dest_path, &store, &snapshot_id) {
             self.restore.error = Some(error);
             return Task::none();
         }
@@ -2586,15 +2709,21 @@ impl AppModel {
             args.push("--".into());
             args.extend(patterns);
         }
+        let matching_task_id = self
+            .config
+            .tasks
+            .iter()
+            .find(|task| task.store_id == store.id && task.snapshot_id == snapshot_id)
+            .map(|task| task.id.clone());
         let job = QueuedJob {
             title: format!(
-                "Restore “{}” to revision {revision}",
-                task.name
+                "Restore “{snapshot_id}” from “{}” to revision {revision}",
+                store.name
             ),
             kind: JobKind::Restore,
-            task_id: Some(task.id.clone()),
+            task_id: matching_task_id,
             cmd: CliCommand {
-                program: resolved.path.clone(),
+                program: resolved.path,
                 args,
                 cwd: dest_path,
                 env: env_for_store(&store, &self.secrets.get(&store.id)),
@@ -2939,10 +3068,11 @@ impl AppModel {
             }
             JobKind::Restore => {
                 if outcome.success {
-                    tasks.push(self.toast(format!("Restore of “{task_name}” finished")));
-                    self.notify("Restore finished", &format!("“{task_name}” was restored"));
+                    let message = format!("{} finished", outcome.job.title);
+                    tasks.push(self.toast(message.clone()));
+                    self.notify("Restore finished", &message);
                 } else {
-                    let message = format!("Restore of “{task_name}” failed: {detail}");
+                    let message = format!("{} failed: {detail}", outcome.job.title);
                     tasks.push(self.toast(message.clone()));
                     self.notify("Restore failed", &message);
                 }
@@ -3528,30 +3658,36 @@ fn prefs_status(repo_path: &str, store: &Store, snapshot_id: &str) -> PrefsState
     }
 }
 
-fn ensure_restore_prefs(destination: &Path, store: &Store, task: &ConfigTask) -> Result<(), String> {
-    let prefs_dir = destination.join(".duplicacy");
-    let prefs_path = prefs_dir.join("preferences");
-    if prefs_path.exists() {
-        let compatible = read_preferences_entries(destination)
-            .map(|entries| {
-                entries.iter().any(|entry| {
-                    entry["name"].as_str() == Some(store.storage_name.as_str())
-                        && entry["id"].as_str() == Some(task.snapshot_id.as_str())
-                })
+fn restore_scratch_dir(store: &Store, snapshot_id: &str) -> PathBuf {
+    let safe = |value: &str| -> String {
+        let cleaned: String = value
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                    c
+                } else {
+                    '-'
+                }
             })
-            .unwrap_or(false);
-        if compatible {
-            return Ok(());
+            .collect();
+        if cleaned.is_empty() {
+            "default".to_string()
+        } else {
+            cleaned
         }
-        return Err(
-            "The destination folder already contains a Duplicacy repository for a different storage or backup ID. Choose another folder."
-                .into(),
-        );
-    }
+    };
+    cli::app_data_dir()
+        .join("restore")
+        .join(safe(&store.id))
+        .join(safe(snapshot_id))
+}
+
+fn write_restore_prefs(repo: &Path, store: &Store, snapshot_id: &str) -> Result<(), String> {
+    let prefs_dir = repo.join(".duplicacy");
     std::fs::create_dir_all(&prefs_dir).map_err(|error| error.to_string())?;
     let prefs = serde_json::json!([{
         "name": store.storage_name,
-        "id": task.snapshot_id,
+        "id": snapshot_id,
         "repository": "",
         "storage": store.url,
         "encrypted": store.encrypted,
@@ -3564,10 +3700,32 @@ fn ensure_restore_prefs(destination: &Path, store: &Store, task: &ConfigTask) ->
         "exclude_by_attribute": false
     }]);
     std::fs::write(
-        prefs_path,
+        prefs_dir.join("preferences"),
         serde_json::to_string_pretty(&prefs).map_err(|error| error.to_string())?,
     )
     .map_err(|error| error.to_string())
+}
+
+fn ensure_restore_prefs(destination: &Path, store: &Store, snapshot_id: &str) -> Result<(), String> {
+    let prefs_path = destination.join(".duplicacy").join("preferences");
+    if prefs_path.exists() {
+        let compatible = read_preferences_entries(destination)
+            .map(|entries| {
+                entries.iter().any(|entry| {
+                    entry["name"].as_str() == Some(store.storage_name.as_str())
+                        && entry["id"].as_str() == Some(snapshot_id)
+                })
+            })
+            .unwrap_or(false);
+        if compatible {
+            return Ok(());
+        }
+        return Err(
+            "The destination folder already contains a Duplicacy repository for a different storage or backup ID. Choose another folder."
+                .into(),
+        );
+    }
+    write_restore_prefs(destination, store, snapshot_id)
 }
 
 const TREE_ENTRY_LIMIT: usize = 1000;

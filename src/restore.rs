@@ -14,7 +14,13 @@ pub enum LoadState<T> {
 
 #[derive(Clone, Debug)]
 pub struct RestoreState {
-    pub task_id: Option<String>,
+    /// Store whose backups are being browsed.
+    pub store_id: Option<String>,
+    /// Backup IDs (snapshot IDs) that exist in the selected store.
+    pub snapshot_ids: LoadState<Vec<String>>,
+    /// Backup ID chosen from the store.
+    pub snapshot_id: Option<String>,
+    /// Revisions for the selected backup ID.
     pub snapshots: LoadState<Vec<Snapshot>>,
     pub selected_revision: Option<u32>,
     pub files: LoadState<Vec<SnapshotFile>>,
@@ -31,7 +37,9 @@ pub struct RestoreState {
 impl Default for RestoreState {
     fn default() -> Self {
         Self {
-            task_id: None,
+            store_id: None,
+            snapshot_ids: LoadState::Idle,
+            snapshot_id: None,
             snapshots: LoadState::Idle,
             selected_revision: None,
             files: LoadState::Idle,
@@ -48,8 +56,14 @@ impl Default for RestoreState {
 }
 
 impl RestoreState {
-    pub fn reset_for_task(&mut self, task_id: Option<String>, destination: String) {
-        self.task_id = task_id;
+    pub fn reset_for_store(&mut self, store_id: Option<String>) {
+        self.store_id = store_id;
+        self.snapshot_ids = LoadState::Idle;
+        self.reset_for_snapshot(None, String::new());
+    }
+
+    pub fn reset_for_snapshot(&mut self, snapshot_id: Option<String>, destination: String) {
+        self.snapshot_id = snapshot_id;
         self.snapshots = LoadState::Idle;
         self.selected_revision = None;
         self.files = LoadState::Idle;
@@ -73,8 +87,11 @@ impl RestoreState {
 
 #[derive(Clone, Debug)]
 pub enum RestoreMessage {
-    SelectTask(String),
-    SelectTaskIndex(usize),
+    SelectStore(String),
+    SelectStoreIndex(usize),
+    RefreshStoreBackups,
+    SelectSnapshotId(String),
+    SelectSnapshotIdIndex(usize),
     RefreshSnapshots,
     SelectRevision(u32),
     SelectRevisionIndex(usize),
@@ -89,12 +106,18 @@ pub enum RestoreMessage {
     SetIgnoreOwner(bool),
     SetThreads(String),
     StartRestore,
+    StoreBackupsLoaded {
+        store_id: String,
+        result: Result<Vec<String>, String>,
+    },
     SnapshotsLoaded {
-        task_id: String,
+        store_id: String,
+        snapshot_id: String,
         result: Result<Vec<Snapshot>, String>,
     },
     FilesLoaded {
-        task_id: String,
+        store_id: String,
+        snapshot_id: String,
         revision: u32,
         result: Result<Vec<SnapshotFile>, String>,
     },

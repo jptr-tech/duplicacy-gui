@@ -24,8 +24,10 @@ nothing is hidden from you.
   regex syntax) with quick-add presets for caches, Trash, node_modules, .git, and temp files.
 - **Schedules** — automatic backups with optional pruning (retention policies) and
   integrity checks, while the app runs in the background.
-- **Restore** — browse snapshots and files, pick individual files or restore everything,
-  choose the destination, and control overwrite/delete/ownership behaviour.
+- **Restore** — pick a store, choose any backup ID that exists in it (even ones never set
+  up as tasks on this computer), browse revisions and files, restore individual files or
+  the whole snapshot, choose the destination, and control overwrite/delete/ownership
+  behaviour.
 - **Tray status indicator** — a live StatusNotifier icon (idle / working / error) with
   a menu to open the app, run a backup now, and quit.
 - **Start on login** — prompted after onboarding; uses the Background portal inside

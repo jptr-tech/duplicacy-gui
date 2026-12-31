@@ -577,69 +577,51 @@ pub fn view_restore(app: &AppModel) -> Element<'_, Message> {
         None,
     ));
 
-    let ready_tasks: Vec<&Task> = app
-        .config
-        .tasks
-        .iter()
-        .filter(|task| !task.init_pending && task.setup_error.is_none())
-        .collect();
-
-    if ready_tasks.is_empty() {
+    if app.config.stores.is_empty() {
         content = content.push(empty_state(
             "document-revert-symbolic",
-            fl!("restore-no-tasks-title"),
-            fl!("restore-no-tasks-body"),
+            fl!("restore-no-stores-title"),
+            fl!("restore-no-stores-body"),
             None,
         ));
         return content.into();
     }
 
-    let selected_task_idx = app
+    let selected_store_idx = app
         .restore
-        .task_id
+        .store_id
         .as_deref()
-        .and_then(|id| ready_tasks.iter().position(|task| task.id == id));
+        .and_then(|id| app.config.stores.iter().position(|store| store.id == id));
 
-    let mut selector_card = widget::column::with_capacity(4).spacing(8);
+    let mut selector_card = widget::column::with_capacity(6).spacing(8);
     selector_card = selector_card.push(
         widget::row::with_capacity(2)
             .spacing(12)
             .align_y(Alignment::Center)
-            .push(widget::text::caption(fl!("restore-task")).width(Length::Fill))
+            .push(widget::text::caption(fl!("restore-store")).width(Length::Fill))
             .push(
                 widget::dropdown(
-                    ready_tasks
+                    app.config
+                        .stores
                         .iter()
-                        .map(|task| task.name.clone())
+                        .map(|store| store.name.clone())
                         .collect::<Vec<_>>(),
-                    selected_task_idx,
-                    |index| Message::Restore(RestoreMessage::SelectTaskIndex(index)),
+                    selected_store_idx,
+                    |index| Message::Restore(RestoreMessage::SelectStoreIndex(index)),
                 )
                 .width(Length::Fixed(320.0)),
             ),
     );
 
-    let selected_task = selected_task_idx.map(|index| ready_tasks[index]);
-    if let Some(task) = selected_task {
-        selector_card = selector_card.push(widget::text::caption(format!(
-            "{} · backup ID: {} · store: {}",
-            task.repo_path,
-            task.snapshot_id,
-            app.config
-                .store(&task.store_id)
-                .map(|store| store.name.as_str())
-                .unwrap_or("unknown")
-        )));
-
-        // Snapshots
-        match &app.restore.snapshots {
+    if let Some(store) = selected_store_idx.map(|index| &app.config.stores[index]) {
+        match &app.restore.snapshot_ids {
             LoadState::Idle | LoadState::Loading => {
                 selector_card = selector_card.push(
                     widget::row::with_capacity(2)
                         .spacing(8)
                         .align_y(Alignment::Center)
                         .push(widget::indeterminate_circular())
-                        .push(widget::text::body(fl!("restore-loading-snapshots"))),
+                        .push(widget::text::body(fl!("restore-loading-backups"))),
                 );
             }
             LoadState::Error(error) => {
@@ -649,61 +631,135 @@ pub fn view_restore(app: &AppModel) -> Element<'_, Message> {
                         .align_y(Alignment::Center)
                         .push(error_box(error.as_str()))
                         .push(
-                            widget::button::standard(fl!("retry"))
-                                .on_press(Message::Restore(RestoreMessage::RefreshSnapshots)),
+                            widget::button::standard(fl!("retry")).on_press(Message::Restore(
+                                RestoreMessage::RefreshStoreBackups,
+                            )),
                         ),
                 );
             }
-            LoadState::Loaded(snapshots) if snapshots.is_empty() => {
-                selector_card = selector_card.push(widget::text::caption(fl!(
-                    "restore-no-snapshots"
-                )));
+            LoadState::Loaded(ids) if ids.is_empty() => {
+                selector_card = selector_card
+                    .push(widget::text::caption(fl!("restore-no-backups")));
             }
-            LoadState::Loaded(snapshots) => {
-                let selected = app.restore.selected_revision.and_then(|revision| {
-                    snapshots
-                        .iter()
-                        .position(|snapshot| snapshot.revision == revision)
-                });
-                let labels: Vec<String> = snapshots
+            LoadState::Loaded(ids) => {
+                let labels: Vec<String> = ids
                     .iter()
-                    .map(|snapshot| {
-                        let mut label = format!("Revision {} · {}", snapshot.revision, snapshot.created);
-                        if !snapshot.details.is_empty() {
-                            label.push_str(" · ");
-                            label.push_str(&snapshot.details);
+                    .map(|id| {
+                        if let Some(task) = app
+                            .config
+                            .tasks
+                            .iter()
+                            .find(|task| task.store_id == store.id && task.snapshot_id == *id)
+                        {
+                            if task.name != *id {
+                                format!("{id} — {}", task.name)
+                            } else {
+                                id.clone()
+                            }
+                        } else {
+                            id.clone()
                         }
-                        label
                     })
                     .collect();
-                selector_card = selector_card.push(
-                    widget::row::with_capacity(2)
-                        .spacing(12)
-                        .align_y(Alignment::Center)
-                        .push(widget::text::caption(fl!("restore-snapshot")).width(Length::Fill))
-                        .push(
-                            widget::dropdown(labels, selected, |index| {
-                                Message::Restore(RestoreMessage::SelectRevisionIndex(index))
-                            })
-                            .width(Length::Fixed(420.0)),
-                        ),
-                );
+                let selected = app
+                    .restore
+                    .snapshot_id
+                    .as_ref()
+                    .and_then(|selected| ids.iter().position(|id| id == selected));
+                selector_card = selector_card
+                    .push(
+                        widget::row::with_capacity(2)
+                            .spacing(12)
+                            .align_y(Alignment::Center)
+                            .push(widget::text::caption(fl!("restore-backup")).width(Length::Fill))
+                            .push(
+                                widget::dropdown(labels, selected, |index| {
+                                    Message::Restore(RestoreMessage::SelectSnapshotIdIndex(index))
+                                })
+                                .width(Length::Fixed(420.0)),
+                            ),
+                    )
+                    .push(widget::text::caption(fl!("restore-backup-hint")));
+            }
+        }
+
+        if app.restore.snapshot_id.is_some() {
+            match &app.restore.snapshots {
+                LoadState::Idle | LoadState::Loading => {
+                    selector_card = selector_card.push(
+                        widget::row::with_capacity(2)
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .push(widget::indeterminate_circular())
+                            .push(widget::text::body(fl!("restore-loading-snapshots"))),
+                    );
+                }
+                LoadState::Error(error) => {
+                    selector_card = selector_card.push(
+                        widget::row::with_capacity(2)
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .push(error_box(error.as_str()))
+                            .push(
+                                widget::button::standard(fl!("retry")).on_press(
+                                    Message::Restore(RestoreMessage::RefreshSnapshots),
+                                ),
+                            ),
+                    );
+                }
+                LoadState::Loaded(snapshots) if snapshots.is_empty() => {
+                    selector_card = selector_card.push(widget::text::caption(fl!(
+                        "restore-no-snapshots"
+                    )));
+                }
+                LoadState::Loaded(snapshots) => {
+                    let selected = app.restore.selected_revision.and_then(|revision| {
+                        snapshots
+                            .iter()
+                            .position(|snapshot| snapshot.revision == revision)
+                    });
+                    let labels: Vec<String> = snapshots
+                        .iter()
+                        .map(|snapshot| {
+                            let mut label =
+                                format!("Revision {} · {}", snapshot.revision, snapshot.created);
+                            if !snapshot.details.is_empty() {
+                                label.push_str(" · ");
+                                label.push_str(&snapshot.details);
+                            }
+                            label
+                        })
+                        .collect();
+                    selector_card = selector_card.push(
+                        widget::row::with_capacity(2)
+                            .spacing(12)
+                            .align_y(Alignment::Center)
+                            .push(
+                                widget::text::caption(fl!("restore-snapshot"))
+                                    .width(Length::Fill),
+                            )
+                            .push(
+                                widget::dropdown(labels, selected, |index| {
+                                    Message::Restore(RestoreMessage::SelectRevisionIndex(index))
+                                })
+                                .width(Length::Fixed(420.0)),
+                            ),
+                    );
+                }
             }
         }
     }
     content = content.push(card(selector_card));
 
-    if let Some(task) = selected_task {
-        if app.restore.selected_revision.is_some() {
-            content = content.push(view_restore_files(app, task));
-            content = content.push(view_restore_destination(app, task));
-        }
+    if app.restore.snapshot_id.is_some() && app.restore.selected_revision.is_some() {
+        content = content.push(view_restore_files(app));
+        content = content.push(view_restore_destination(app));
     }
 
     content.into()
 }
 
-fn view_restore_files<'a>(app: &'a AppModel, _task: &'a Task) -> Element<'a, Message> {
+fn view_restore_files(app: &AppModel) -> Element<'_, Message> {
     let mut body = widget::column::with_capacity(8).spacing(10);
     body = body.push(widget::text::title3(fl!("restore-files-title")));
 
@@ -737,9 +793,12 @@ fn view_restore_files<'a>(app: &'a AppModel, _task: &'a Task) -> Element<'a, Mes
                     .spacing(10)
                     .align_y(Alignment::Center)
                     .push(
-                        widget::text_input(fl!("restore-filter-placeholder"), app.restore.filter.as_str())
-                            .on_input(|value| Message::Restore(RestoreMessage::SetFilter(value)))
-                            .width(Length::Fill),
+                        widget::text_input(
+                            fl!("restore-filter-placeholder"),
+                            app.restore.filter.as_str(),
+                        )
+                        .on_input(|value| Message::Restore(RestoreMessage::SetFilter(value)))
+                        .width(Length::Fill),
                     )
                     .push(
                         widget::button::standard(fl!("restore-select-all"))
@@ -768,9 +827,7 @@ fn view_restore_files<'a>(app: &'a AppModel, _task: &'a Task) -> Element<'a, Mes
                         .push(
                             widget::Checkbox::new(selected).on_toggle({
                                 let path = path.clone();
-                                move |_| {
-                                    Message::Restore(RestoreMessage::ToggleFile(path.clone()))
-                                }
+                                move |_| Message::Restore(RestoreMessage::ToggleFile(path.clone()))
                             }),
                         )
                         .push(widget::text::monotext(path).width(Length::Fill))
@@ -794,7 +851,7 @@ fn view_restore_files<'a>(app: &'a AppModel, _task: &'a Task) -> Element<'a, Mes
     card(body)
 }
 
-fn view_restore_destination<'a>(app: &'a AppModel, task: &'a Task) -> Element<'a, Message> {
+fn view_restore_destination(app: &AppModel) -> Element<'_, Message> {
     let spacing = cosmic::theme::spacing();
     let mut body = widget::column::with_capacity(10).spacing(10);
     body = body.push(widget::text::title3(fl!("restore-destination-title")));
@@ -804,9 +861,12 @@ fn view_restore_destination<'a>(app: &'a AppModel, task: &'a Task) -> Element<'a
             .spacing(8)
             .align_y(Alignment::Center)
             .push(
-                widget::text_input(fl!("restore-destination-placeholder"), app.restore.destination.as_str())
-                    .on_input(|value| Message::Restore(RestoreMessage::SetDestination(value)))
-                    .width(Length::Fill),
+                widget::text_input(
+                    fl!("restore-destination-placeholder"),
+                    app.restore.destination.as_str(),
+                )
+                .on_input(|value| Message::Restore(RestoreMessage::SetDestination(value)))
+                .width(Length::Fill),
             )
             .push(
                 widget::button::standard(fl!("browse"))
@@ -814,9 +874,7 @@ fn view_restore_destination<'a>(app: &'a AppModel, task: &'a Task) -> Element<'a
             ),
     );
 
-    if app.restore.destination.trim() != task.repo_path {
-        body = body.push(widget::text::caption(fl!("restore-destination-note")));
-    }
+    body = body.push(widget::text::caption(fl!("restore-destination-note")));
 
     body = body.push(
         widget::settings::item::builder(fl!("restore-overwrite"))
