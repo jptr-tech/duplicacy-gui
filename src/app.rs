@@ -3881,6 +3881,7 @@ impl AppModel {
             return Task::none();
         }
         let mut start_job: Option<(QueuedJob, std::sync::Arc<AtomicBool>)> = None;
+        let mut queued_titles = Vec::new();
         {
             let mut runtime = self.lock_runtime();
             for job in jobs {
@@ -3890,14 +3891,18 @@ impl AppModel {
                     runtime.active = Some(active);
                     start_job = Some((job, cancel));
                 } else {
-                    runtime::log_line(
-                        &self.runtime,
-                        LogKind::Info,
-                        format!("Queued: {}", job.title),
-                    );
+                    queued_titles.push(job.title.clone());
                     runtime.queue.push_back(job);
                 }
             }
+        }
+        // Log after releasing the runtime lock (log_line locks it internally).
+        for title in queued_titles {
+            runtime::log_line(
+                &self.runtime,
+                LogKind::Info,
+                format!("Queued: {title}"),
+            );
         }
         match start_job {
             Some((job, cancel)) => self.spawn_job(job, cancel),
