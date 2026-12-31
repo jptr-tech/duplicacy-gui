@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
@@ -302,7 +304,12 @@ impl std::fmt::Debug for CliCommand {
 
 impl CliCommand {
     pub fn display(&self) -> String {
-        let mut out = String::from(binary_name());
+        let program = self
+            .program
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(binary_name());
+        let mut out = String::from(program);
         for arg in &self.args {
             out.push(' ');
             if arg.contains(' ') {
@@ -325,6 +332,7 @@ impl CliCommand {
 pub struct CliRunResult {
     pub exit_code: Option<i32>,
     pub success: bool,
+    pub cancelled: bool,
     pub lines: Vec<String>,
 }
 
@@ -366,7 +374,19 @@ fn build_tokio_command(cmd: &CliCommand) -> TokioCommand {
 }
 
 /// Run a command, streaming each output line to `on_line` as it arrives.
-pub async fn run_streaming<F>(cmd: &CliCommand, mut on_line: F) -> CliRunResult
+pub async fn run_streaming<F>(cmd: &CliCommand, on_line: F) -> CliRunResult
+where
+    F: FnMut(&str) + Send,
+{
+    run_streaming_cancellable(cmd, on_line, None).await
+}
+
+/// Run a command, streaming output until it finishes or `cancel` is set.
+pub async fn run_streaming_cancellable<F>(
+    cmd: &CliCommand,
+    mut on_line: F,
+    cancel: Option<Arc<AtomicBool>>,
+) -> CliRunResult
 where
     F: FnMut(&str) + Send,
 {
@@ -374,11 +394,12 @@ where
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
-            let message = format!("Could not start Duplicacy ({}): {error}", cmd.program.display());
+            let message = format!("Could not start {}: {error}", cmd.program.display());
             on_line(&message);
             return CliRunResult {
                 exit_code: None,
                 success: false,
+                cancelled: false,
                 lines: vec![message],
             };
         }
@@ -398,15 +419,51 @@ where
     drop(tx);
 
     let mut lines = Vec::new();
-    while let Some(line) = rx.recv().await {
-        on_line(&line);
-        lines.push(line);
-    }
-    if let Some(task) = stdout_task {
-        let _ = task.await;
-    }
-    if let Some(task) = stderr_task {
-        let _ = task.await;
+    let cancelled = if let Some(cancel) = cancel {
+        let mut ticker = tokio::time::interval(Duration::from_millis(100));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cancelled = false;
+        loop {
+            tokio::select! {
+                maybe_line = rx.recv() => match maybe_line {
+                    Some(line) => {
+                        on_line(&line);
+                        lines.push(line);
+                    }
+                    None => break,
+                },
+                _ = ticker.tick() => {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                        let _ = child.kill().await;
+                        break;
+                    }
+                }
+            }
+        }
+        cancelled
+    } else {
+        while let Some(line) = rx.recv().await {
+            on_line(&line);
+            lines.push(line);
+        }
+        false
+    };
+
+    if cancelled {
+        if let Some(task) = stdout_task {
+            task.abort();
+        }
+        if let Some(task) = stderr_task {
+            task.abort();
+        }
+    } else {
+        if let Some(task) = stdout_task {
+            let _ = task.await;
+        }
+        if let Some(task) = stderr_task {
+            let _ = task.await;
+        }
     }
 
     let status = child.wait().await;
@@ -414,10 +471,42 @@ where
         Ok(status) => (status.code(), status.success()),
         Err(_) => (None, false),
     };
+    if cancelled {
+        let message = "Cancelled by user".to_string();
+        on_line(&message);
+        lines.push(message);
+    }
     CliRunResult {
         exit_code,
-        success,
+        success: success && !cancelled,
+        cancelled,
         lines,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_streaming_command_kills_child() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_task = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel_task.store(true, Ordering::Relaxed);
+        });
+        let cmd = CliCommand {
+            program: PathBuf::from("/bin/sleep"),
+            args: vec!["5".to_string()],
+            cwd: PathBuf::from("."),
+            env: Vec::new(),
+        };
+        let start = std::time::Instant::now();
+        let result = run_streaming_cancellable(&cmd, |_| {}, Some(cancel)).await;
+        assert!(result.cancelled);
+        assert!(!result.success);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 }
 

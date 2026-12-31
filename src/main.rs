@@ -5,11 +5,13 @@ mod config;
 mod filters;
 mod forms;
 mod i18n;
+mod manage;
 mod restore;
 mod runtime;
 mod secrets;
 mod store_form;
 mod tray;
+mod usage;
 mod views;
 mod welcome;
 

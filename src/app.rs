@@ -10,6 +10,7 @@ use crate::config::{
 use crate::fl;
 use crate::filters;
 use crate::forms::{self, ScheduleForm, ScheduleFormMessage, TaskForm, TaskFormMessage};
+use crate::manage::{ManageMessage, StoreManageState};
 use crate::restore::{LoadState, RestoreMessage, RestoreState, RestoreTree};
 use crate::runtime::{self, JobKind, JobOutcome, LogKind, QueuedJob, Runtime};
 use crate::secrets::Secrets;
@@ -17,6 +18,7 @@ use crate::store_form::{
     Provider, StoreCandidate, StoreForm, StoreFormMessage, StoreFormStep,
 };
 use crate::tray::{self, StatusKind, TrayState, TrayTask};
+use crate::usage::{self, StoreUsage};
 use crate::views;
 use crate::welcome::{self, Welcome, WelcomeMessage, WelcomeStep};
 use cosmic::Application;
@@ -124,6 +126,11 @@ pub enum ConfirmAction {
     RemoveTask(String),
     RemoveSchedule(String),
     ResetHostKeys,
+    DeleteBackup {
+        store_id: String,
+        snapshot_id: String,
+        max_revision: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +142,7 @@ pub enum DialogState {
     Prune {
         task_id: String,
     },
+    StoreManage,
     Filters {
         task_id: String,
     },
@@ -209,6 +217,14 @@ pub enum Message {
     AddStore,
     EditStore(String),
     RemoveStore(String),
+    RefreshUsage,
+    RefreshStoreUsage(String),
+    UsageLoaded {
+        store_id: String,
+        generation: u64,
+        result: Result<StoreUsage, String>,
+    },
+    Manage(ManageMessage),
     // Tasks
     TaskForm(TaskFormMessage),
     NewTask,
@@ -239,6 +255,7 @@ pub enum Message {
     RunScheduleNow(String),
     // Restore
     Restore(RestoreMessage),
+    CancelRestore,
     // Settings
     SetStartAtLogin(bool),
     StartAtLoginApplied(Result<(), String>),
@@ -336,6 +353,13 @@ pub struct AppModel {
     prune_keep: String,
     prune_error: Option<String>,
     pub(crate) restore: RestoreState,
+    pub(crate) usage: BTreeMap<String, LoadState<StoreUsage>>,
+    pub(crate) usage_updated_at: BTreeMap<String, i64>,
+    pub(crate) usage_refreshing: BTreeSet<String>,
+    pending_usage: BTreeSet<String>,
+    usage_reload_after: BTreeSet<String>,
+    usage_generation: BTreeMap<String, u64>,
+    pub(crate) manage: StoreManageState,
     pub(crate) welcome: Welcome,
     context_page: ContextPage,
     toasts: widget::Toasts<Message>,
@@ -438,6 +462,13 @@ impl cosmic::Application for AppModel {
             prune_keep: "7:30, 1:180".to_string(),
             prune_error: None,
             restore: RestoreState::default(),
+            usage: BTreeMap::new(),
+            usage_updated_at: BTreeMap::new(),
+            usage_refreshing: BTreeSet::new(),
+            pending_usage: BTreeSet::new(),
+            usage_reload_after: BTreeSet::new(),
+            usage_generation: BTreeMap::new(),
+            manage: StoreManageState::default(),
             welcome,
             context_page: ContextPage::Activity,
             toasts: widget::Toasts::new(Message::CloseToast),
@@ -472,6 +503,7 @@ impl cosmic::Application for AppModel {
         for error in startup_errors {
             runtime::log_line(&app.runtime, LogKind::Error, error);
         }
+        app.load_usage_cache();
 
         let cli_probe = app.refresh_cli();
         let cli_task = if app.cli.resolved.is_none() {
@@ -480,13 +512,18 @@ impl cosmic::Application for AppModel {
         } else {
             cli_probe
         };
+        let startup_usage = if app.cli.resolved.is_some() && !app.config.stores.is_empty() {
+            app.refresh_usage_if_stale()
+        } else {
+            Task::none()
+        };
         let open = if flags.background {
             Task::none()
         } else {
             app.open_window()
         };
         let title = app.update_title();
-        (app, Task::batch([open, cli_task, title]))
+        (app, Task::batch([open, cli_task, title, startup_usage]))
     }
 
     fn nav_model(&self) -> Option<&nav_bar::Model> {
@@ -496,17 +533,21 @@ impl cosmic::Application for AppModel {
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
         self.nav.activate(id);
         let title = self.update_title();
-        if self.nav.active_data::<Page>() == Some(&Page::Restore)
+        let mut tasks = vec![title];
+        let page = self.nav.active_data::<Page>().copied();
+        if page == Some(Page::Restore)
             && !self.welcome.active
             && self.restore.store_id.is_none()
         {
             if let Some(store_id) = self.config.stores.first().map(|store| store.id.clone()) {
                 self.restore.reset_for_store(Some(store_id.clone()));
-                let load = self.load_store_backups(store_id);
-                return Task::batch([title, load]);
+                tasks.push(self.load_store_backups(store_id));
             }
         }
-        title
+        if page == Some(Page::Stores) && !self.welcome.active {
+            tasks.push(self.refresh_usage_if_stale());
+        }
+        Task::batch(tasks)
     }
 
     fn header_start(&self) -> Vec<Element<'_, Message>> {
@@ -565,7 +606,9 @@ impl cosmic::Application for AppModel {
                 .into(),
         };
         let queued = runtime.queue.len();
-        let mut row = widget::row::with_capacity(4)
+        let restore_active = active.kind == JobKind::Restore
+            && !active.cancel.load(Ordering::Relaxed);
+        let mut row = widget::row::with_capacity(5)
             .spacing(12)
             .align_y(Alignment::Center)
             .push(widget::text::caption(format!(
@@ -576,6 +619,12 @@ impl cosmic::Application for AppModel {
             .push(progress);
         if queued > 0 {
             row = row.push(widget::text::caption(format!("{queued} queued")));
+        }
+        if restore_active {
+            row = row.push(
+                widget::button::destructive(fl!("restore-cancel"))
+                    .on_press(Message::CancelRestore),
+            );
         }
         Some(widget::container(row).padding([0, 16]).into())
     }
@@ -692,6 +741,20 @@ impl cosmic::Application for AppModel {
                         .into(),
                 )
             }
+            DialogState::StoreManage => Some(
+                widget::dialog()
+                    .title(fl!("manage-title"))
+                    .width(Length::Fixed(640.0))
+                    .control(
+                        widget::scrollable(views::view_store_manage(self))
+                            .height(Length::Fixed(520.0)),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("close"))
+                            .on_press(Message::CancelDialog),
+                    )
+                    .into(),
+            ),
             DialogState::Filters { task_id } => Some(self.view_filters_dialog(task_id)),
             DialogState::Confirm {
                 title,
@@ -886,7 +949,8 @@ impl cosmic::Application for AppModel {
                         self.cli_download_error = None;
                         let check = self.refresh_cli();
                         let toast = self.toast(fl!("cli-download-success", version = version.as_str()));
-                        return Task::batch([check, toast]);
+                        let usage = self.refresh_usage_if_stale();
+                        return Task::batch([check, toast, usage]);
                     }
                     Err(error) => {
                         self.cli_download_error = Some(error.clone());
@@ -963,6 +1027,70 @@ impl cosmic::Application for AppModel {
                 };
                 Task::none()
             }
+            Message::RefreshUsage => return self.refresh_usage(true),
+            Message::RefreshStoreUsage(store_id) => return self.load_store_usage(store_id),
+            Message::UsageLoaded {
+                store_id,
+                generation,
+                result,
+            } => {
+                let current = self
+                    .usage_generation
+                    .get(&store_id)
+                    .copied()
+                    .unwrap_or(0);
+                if generation != current || self.config.store(&store_id).is_none() {
+                    if self.usage_reload_after.remove(&store_id)
+                        && self.config.store(&store_id).is_some()
+                    {
+                        self.usage_refreshing.remove(&store_id);
+                        return self.load_store_usage(store_id);
+                    }
+                    self.usage_refreshing.remove(&store_id);
+                    if self.config.store(&store_id).is_none() {
+                        self.usage.remove(&store_id);
+                        self.usage_updated_at.remove(&store_id);
+                        self.pending_usage.remove(&store_id);
+                    }
+                    return Task::none();
+                }
+                self.usage_refreshing.remove(&store_id);
+                self.pending_usage.remove(&store_id);
+                self.usage_reload_after.remove(&store_id);
+                match result {
+                    Ok(usage) => {
+                        let mut updated_at = cli::now_epoch();
+                        if let Some(store) = self.config.store(&store_id).cloned() {
+                            match usage::save_cached_usage(&store, &usage) {
+                                Ok(cached_at) => updated_at = cached_at,
+                                Err(error) => runtime::log_line(
+                                    &self.runtime,
+                                    LogKind::Error,
+                                    format!(
+                                        "Could not save storage usage cache for “{}”: {error}",
+                                        store.name
+                                    ),
+                                ),
+                            }
+                        }
+                        self.usage_updated_at.insert(store_id.clone(), updated_at);
+                        self.usage.insert(store_id, LoadState::Loaded(usage));
+                    }
+                    Err(error) => {
+                        if matches!(self.usage.get(&store_id), Some(LoadState::Loaded(_))) {
+                            runtime::log_line(
+                                &self.runtime,
+                                LogKind::Error,
+                                format!("Storage usage refresh failed: {error}"),
+                            );
+                        } else {
+                            self.usage.insert(store_id, LoadState::Error(error));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::Manage(message) => return self.update_manage(message),
             // ---------- Tasks ----------
             Message::TaskForm(message) => return self.update_task_form(message),
             Message::NewTask => {
@@ -1101,6 +1229,7 @@ impl cosmic::Application for AppModel {
             Message::RunScheduleNow(id) => return self.run_schedule_now(&id),
             // ---------- Restore ----------
             Message::Restore(message) => return self.update_restore(message),
+            Message::CancelRestore => return self.cancel_restore(),
             // ---------- Settings ----------
             Message::SetStartAtLogin(enabled) => {
                 self.config.settings.start_at_login = enabled;
@@ -1358,7 +1487,8 @@ impl AppModel {
         self.config.settings.cli_path = path;
         let save = self.save_config_toast();
         let check = self.refresh_cli();
-        Task::batch([save, check])
+        let usage = self.refresh_usage_if_stale();
+        Task::batch([save, check, usage])
     }
 
     fn download_cli(&mut self) -> Task<Message> {
@@ -1430,6 +1560,7 @@ impl AppModel {
             let kind_label = match active.kind {
                 JobKind::Backup => "Backing up",
                 JobKind::Prune { .. } => "Pruning",
+                JobKind::DeleteBackup { .. } => "Deleting backups",
                 JobKind::Check => "Checking",
                 JobKind::Restore => "Restoring",
                 JobKind::InitTask => "Setting up",
@@ -1503,10 +1634,10 @@ impl AppModel {
             .collect();
 
         if due_ids.is_empty() {
-            return Task::none();
+            return self.start_pending_usage();
         }
         if self.cli.resolved.is_none() {
-            return Task::none();
+            return self.start_pending_usage();
         }
 
         let mut jobs = Vec::new();
@@ -1547,6 +1678,25 @@ impl AppModel {
         Task::batch([save, enqueue])
     }
 
+    fn start_pending_usage(&mut self) -> Task<Message> {
+        let busy = {
+            let runtime = self.lock_runtime();
+            runtime.active.is_some() || !runtime.queue.is_empty()
+        };
+        if busy || self.pending_usage.is_empty() {
+            return Task::none();
+        }
+        let ids: Vec<String> = self.pending_usage.iter().cloned().collect();
+        let mut tasks = Vec::new();
+        for store_id in ids {
+            self.pending_usage.remove(&store_id);
+            self.usage_refreshing.remove(&store_id);
+            self.usage_reload_after.remove(&store_id);
+            tasks.push(self.load_store_usage(store_id));
+        }
+        Task::batch(tasks)
+    }
+
     // ------------------------------------------------------------------
     // Welcome
     // ------------------------------------------------------------------
@@ -1579,7 +1729,11 @@ impl AppModel {
                 let apply = cosmic::task::future(async move {
                     Message::StartAtLoginApplied(autostart::apply(want_autostart).await)
                 });
-                return Task::batch([save, title, apply]);
+                let mut tasks = vec![save, title, apply];
+                if page == Page::Stores {
+                    tasks.push(self.refresh_usage_if_stale());
+                }
+                return Task::batch(tasks);
             }
         }
         Task::none()
@@ -1911,6 +2065,7 @@ impl AppModel {
             self.config.stores.push(candidate.store.clone());
         }
         let store_id = candidate.store.id.clone();
+        self.invalidate_usage(&store_id, true);
         let mut new_tasks = Vec::new();
         let mut errors = Vec::new();
         if let Some(imports) = imports {
@@ -1966,6 +2121,9 @@ impl AppModel {
         }
         if !self.welcome.active {
             tasks.push(self.update_title());
+            if self.nav.active_data::<Page>() == Some(&Page::Stores) {
+                tasks.push(self.load_store_usage(store_id));
+            }
         }
         Task::batch(tasks)
     }
@@ -2163,6 +2321,11 @@ impl AppModel {
                     return self.toast(fl!("store-in-use-toast"));
                 }
                 self.config.stores.retain(|store| store.id != id);
+                self.invalidate_usage(&id, true);
+                self.pending_usage.remove(&id);
+                self.usage_refreshing.remove(&id);
+                self.usage_reload_after.remove(&id);
+                self.usage_generation.remove(&id);
                 if self.restore.store_id.as_deref() == Some(id.as_str()) {
                     self.restore = RestoreState::default();
                 }
@@ -2189,6 +2352,25 @@ impl AppModel {
                 let save = self.save_config_toast();
                 let toast = self.toast(fl!("schedule-removed-toast"));
                 Task::batch([save, toast])
+            }
+            ConfirmAction::DeleteBackup {
+                store_id,
+                snapshot_id,
+                max_revision,
+            } => {
+                let jobs = match max_revision {
+                    Some(max_revision) => {
+                        self.jobs_delete_backup(&store_id, &snapshot_id, max_revision)
+                    }
+                    None => self.jobs_remove_empty_backup_target(&store_id, &snapshot_id),
+                };
+                let jobs = match jobs {
+                    Ok(jobs) => jobs,
+                    Err(error) => return self.toast_error(error),
+                };
+                let enqueue = self.enqueue_jobs(jobs);
+                let toast = self.toast(fl!("manage-delete-queued"));
+                Task::batch([enqueue, toast])
             }
             ConfirmAction::ResetHostKeys => {
                 let mut paths = vec![cli::probe_repo_dir()
@@ -2319,6 +2501,43 @@ impl AppModel {
     // ------------------------------------------------------------------
     // Restore
     // ------------------------------------------------------------------
+
+    fn cancel_restore(&mut self) -> Task<Message> {
+        let (title, removed) = {
+            let mut runtime = self.lock_runtime();
+            let Some(active) = runtime.active.as_mut() else {
+                return Task::none();
+            };
+            if active.kind != JobKind::Restore {
+                return Task::none();
+            }
+            if active.cancel.swap(true, Ordering::Relaxed) {
+                return Task::none();
+            }
+            active.status_line = fl!("restore-cancelling");
+            let title = active.title.clone();
+            let removed = runtime
+                .queue
+                .iter()
+                .filter(|job| job.kind == JobKind::Restore)
+                .count();
+            runtime.queue.retain(|job| job.kind != JobKind::Restore);
+            (title, removed)
+        };
+        if removed > 0 {
+            runtime::log_line(
+                &self.runtime,
+                LogKind::Info,
+                format!("Removed {removed} queued restore(s)"),
+            );
+        }
+        runtime::log_line(
+            &self.runtime,
+            LogKind::Info,
+            format!("Cancelling restore: {title}"),
+        );
+        self.toast(fl!("restore-cancelling"))
+    }
 
     fn update_restore(&mut self, message: RestoreMessage) -> Task<Message> {
         match message {
@@ -2754,6 +2973,7 @@ impl AppModel {
             ),
             kind: JobKind::Restore,
             task_id: matching_task_id,
+            store_id: Some(store.id.clone()),
             cmd: CliCommand {
                 program: resolved.path,
                 args,
@@ -2762,6 +2982,692 @@ impl AppModel {
             },
         };
         self.enqueue_jobs(vec![job])
+    }
+
+    // ------------------------------------------------------------------
+    // Usage graphs
+    // ------------------------------------------------------------------
+
+    fn load_usage_cache(&mut self) {
+        for store in &self.config.stores {
+            if let Some(cached) = usage::load_cached_usage(store) {
+                self.usage
+                    .insert(store.id.clone(), LoadState::Loaded(cached.usage));
+                self.usage_updated_at
+                    .insert(store.id.clone(), cached.cached_at);
+            }
+        }
+    }
+
+    fn invalidate_usage(&mut self, store_id: &str, remove_cache: bool) {
+        let next = self
+            .usage_generation
+            .get(store_id)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.usage_generation.insert(store_id.to_string(), next);
+        self.usage.remove(store_id);
+        self.usage_updated_at.remove(store_id);
+        if self.usage_refreshing.contains(store_id) {
+            self.usage_reload_after.insert(store_id.to_string());
+        } else {
+            self.pending_usage.remove(store_id);
+        }
+        if remove_cache {
+            usage::remove_cached_usage(store_id);
+        }
+    }
+
+    fn refresh_usage_if_stale(&mut self) -> Task<Message> {
+        let now = cli::now_epoch();
+        let store_ids: Vec<String> = self
+            .config
+            .stores
+            .iter()
+            .filter(|store| {
+                !self.usage_refreshing.contains(&store.id)
+                    && match self.usage.get(&store.id) {
+                        Some(LoadState::Loading) => false,
+                        Some(LoadState::Loaded(_)) => {
+                            usage::cache_is_stale(
+                                self.usage_updated_at.get(&store.id).copied(),
+                                now,
+                            )
+                        }
+                        Some(LoadState::Idle) | Some(LoadState::Error(_)) | None => true,
+                    }
+            })
+            .map(|store| store.id.clone())
+            .collect();
+        let tasks: Vec<Task<Message>> = store_ids
+            .into_iter()
+            .map(|store_id| self.load_store_usage(store_id))
+            .collect();
+        Task::batch(tasks)
+    }
+
+    fn refresh_usage(&mut self, force: bool) -> Task<Message> {
+        let store_ids: Vec<String> = self
+            .config
+            .stores
+            .iter()
+            .filter(|store| {
+                !self.usage_refreshing.contains(&store.id)
+                    && (force
+                        || !matches!(
+                            self.usage.get(&store.id),
+                            Some(LoadState::Loading) | Some(LoadState::Loaded(_))
+                        ))
+            })
+            .map(|store| store.id.clone())
+            .collect();
+        let tasks: Vec<Task<Message>> = store_ids
+            .into_iter()
+            .map(|store_id| self.load_store_usage(store_id))
+            .collect();
+        Task::batch(tasks)
+    }
+
+    fn load_store_usage(&mut self, store_id: String) -> Task<Message> {
+        if self.usage_refreshing.contains(&store_id) {
+            return Task::none();
+        }
+        let Some(store) = self.config.store(&store_id).cloned() else {
+            self.usage_refreshing.remove(&store_id);
+            self.pending_usage.remove(&store_id);
+            self.usage_reload_after.remove(&store_id);
+            return Task::none();
+        };
+        let Some(resolved) = self.cli.resolved.clone() else {
+            self.usage_refreshing.remove(&store_id);
+            self.pending_usage.remove(&store_id);
+            self.usage_reload_after.remove(&store_id);
+            if !matches!(self.usage.get(&store_id), Some(LoadState::Loaded(_))) {
+                self.usage.insert(store_id, LoadState::Error(fl!("store-need-cli")));
+            }
+            return Task::none();
+        };
+        let busy = {
+            let runtime = self.lock_runtime();
+            runtime.active.is_some() || !runtime.queue.is_empty()
+        };
+        if busy {
+            self.pending_usage.insert(store_id.clone());
+            self.usage_refreshing.insert(store_id.clone());
+            if !matches!(self.usage.get(&store_id), Some(LoadState::Loaded(_))) {
+                self.usage.insert(store_id, LoadState::Loading);
+            }
+            return Task::none();
+        }
+        self.pending_usage.remove(&store_id);
+        self.usage_reload_after.remove(&store_id);
+        self.usage_refreshing.insert(store_id.clone());
+        let scratch = restore_scratch_dir(&store, "__usage__");
+        if let Err(error) = write_restore_prefs(&scratch, &store, "duplicacy-gui-usage") {
+            self.usage_refreshing.remove(&store_id);
+            if matches!(self.usage.get(&store_id), Some(LoadState::Loaded(_))) {
+                runtime::log_line(
+                    &self.runtime,
+                    LogKind::Error,
+                    format!("Could not prepare storage usage check: {error}"),
+                );
+            } else {
+                self.usage.insert(store_id, LoadState::Error(error));
+            }
+            return Task::none();
+        }
+        if !matches!(self.usage.get(&store_id), Some(LoadState::Loaded(_))) {
+            self.usage.insert(store_id.clone(), LoadState::Loading);
+        }
+        let generation = self
+            .usage_generation
+            .get(&store_id)
+            .copied()
+            .unwrap_or(0);
+        let rt = self.runtime.clone();
+        let env = env_for_store(&store, &self.secrets.get(&store.id));
+        cosmic::task::future(async move {
+            let cmd = CliCommand {
+                program: resolved.path,
+                args: vec![
+                    "-background".to_string(),
+                    "check".to_string(),
+                    "-tabular".to_string(),
+                    "-storage".to_string(),
+                    store.storage_name.clone(),
+                ],
+                cwd: scratch,
+                env,
+            };
+            let result = runtime::run_adhoc(&cmd, rt, "Load storage usage").await;
+            let outcome = if result.success {
+                Ok(usage::parse_store_usage(&result.lines))
+            } else {
+                Err(tail_text(&result.text(), 8))
+            };
+            Message::UsageLoaded {
+                store_id,
+                generation,
+                result: outcome,
+            }
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Store management
+    // ------------------------------------------------------------------
+
+    fn update_manage(&mut self, message: ManageMessage) -> Task<Message> {
+        match message {
+            ManageMessage::Open(store_id) => {
+                self.manage.reset_for_store(Some(store_id.clone()));
+                self.manage.keep = "7:30, 1:180".to_string();
+                self.dialog = DialogState::StoreManage;
+                return self.load_manage_backups(store_id);
+            }
+            ManageMessage::RefreshBackups => {
+                if let Some(store_id) = self.manage.store_id.clone() {
+                    self.manage.reset_backup(None);
+                    return self.load_manage_backups(store_id);
+                }
+            }
+            ManageMessage::SelectBackup(snapshot_id) => {
+                let Some(store_id) = self.manage.store_id.clone() else {
+                    return Task::none();
+                };
+                self.manage.reset_backup(Some(snapshot_id.clone()));
+                return self.load_manage_snapshots(store_id, snapshot_id);
+            }
+            ManageMessage::SelectBackupIndex(index) => {
+                let snapshot_id = match &self.manage.backups {
+                    LoadState::Loaded(ids) => ids.get(index).cloned(),
+                    _ => None,
+                };
+                if let Some(snapshot_id) = snapshot_id {
+                    return self.update_manage(ManageMessage::SelectBackup(snapshot_id));
+                }
+            }
+            ManageMessage::SetKeep(value) => self.manage.keep = value,
+            ManageMessage::Prune => {
+                let (Some(store_id), Some(snapshot_id)) = (
+                    self.manage.store_id.clone(),
+                    self.manage.selected_backup.clone(),
+                ) else {
+                    self.manage.error = Some(fl!("manage-choose-backup"));
+                    return Task::none();
+                };
+                match self.jobs_prune_backup(&store_id, &snapshot_id, &self.manage.keep) {
+                    Ok(jobs) => {
+                        self.dialog = DialogState::None;
+                        self.manage.error = None;
+                        let enqueue = self.enqueue_jobs(jobs);
+                        let toast = self.toast(fl!("prune-queued"));
+                        return Task::batch([enqueue, toast]);
+                    }
+                    Err(error) => self.manage.error = Some(error),
+                }
+            }
+            ManageMessage::Delete => {
+                let (Some(store_id), Some(snapshot_id)) = (
+                    self.manage.store_id.clone(),
+                    self.manage.selected_backup.clone(),
+                ) else {
+                    self.manage.error = Some(fl!("manage-choose-backup"));
+                    return Task::none();
+                };
+                let max_revision = match &self.manage.snapshots {
+                    LoadState::Loaded(snapshots) => {
+                        snapshots.iter().map(|snapshot| snapshot.revision).max()
+                    }
+                    _ => {
+                        self.manage.error = Some(fl!("manage-load-revisions-first"));
+                        return Task::none();
+                    }
+                };
+                let store_name = self
+                    .config
+                    .store(&store_id)
+                    .map(|store| store.name.clone())
+                    .unwrap_or_else(|| store_id.clone());
+                let body = if max_revision.is_some() {
+                    format!(
+                        "Delete backup “{snapshot_id}” from “{store_name}” permanently? This removes every revision, unreferenced chunks, and the backup target from the store. Other backups are kept, and chunks still used by them are not deleted. This cannot be undone."
+                    )
+                } else {
+                    format!(
+                        "Remove the empty backup target “{snapshot_id}” from “{store_name}” permanently? It has no revisions left, so only the leftover target is removed. This cannot be undone."
+                    )
+                };
+                self.dialog = DialogState::Confirm {
+                    title: fl!("manage-delete-title"),
+                    body,
+                    confirm_label: fl!("manage-delete-confirm"),
+                    destructive: true,
+                    action: ConfirmAction::DeleteBackup {
+                        store_id,
+                        snapshot_id,
+                        max_revision,
+                    },
+                };
+            }
+            ManageMessage::BackupsLoaded { store_id, result } => {
+                if self.manage.store_id.as_deref() != Some(store_id.as_str()) {
+                    return Task::none();
+                }
+                self.manage.backups = match result {
+                    Ok(ids) => LoadState::Loaded(ids),
+                    Err(error) => LoadState::Error(error),
+                };
+            }
+            ManageMessage::SnapshotsLoaded {
+                store_id,
+                snapshot_id,
+                result,
+            } => {
+                if self.manage.store_id.as_deref() == Some(store_id.as_str())
+                    && self.manage.selected_backup.as_deref() == Some(snapshot_id.as_str())
+                {
+                    self.manage.snapshots = match result {
+                        Ok(snapshots) => LoadState::Loaded(snapshots),
+                        Err(error) => LoadState::Error(error),
+                    };
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn load_manage_backups(&mut self, store_id: String) -> Task<Message> {
+        let Some(store) = self.config.store(&store_id).cloned() else {
+            self.manage.backups = LoadState::Error(fl!("task-store-missing"));
+            return Task::none();
+        };
+        let Some(resolved) = self.cli.resolved.clone() else {
+            self.manage.backups = LoadState::Error(fl!("store-need-cli"));
+            return Task::none();
+        };
+        self.manage.backups = LoadState::Loading;
+        self.manage.error = None;
+        let rt = self.runtime.clone();
+        let env = env_for_store(&store, &self.secrets.get(&store.id));
+        cosmic::task::future(async move {
+            let probe_repo = cli::probe_repo_dir();
+            let _ = std::fs::create_dir_all(probe_repo.join(".duplicacy"));
+            let mut args = vec!["-background".to_string(), "info".to_string()];
+            if store.encrypted {
+                args.push("-e".into());
+            }
+            args.push("-repository".into());
+            args.push(probe_repo.display().to_string());
+            args.push("-storage-name".into());
+            args.push(store.storage_name.clone());
+            args.push(store.url.clone());
+            let cmd = CliCommand {
+                program: resolved.path,
+                args,
+                cwd: probe_repo,
+                env,
+            };
+            let result = runtime::run_adhoc(&cmd, rt, "List backups in store").await;
+            let outcome = if result.success {
+                let info = cli::parse_storage_info(&result);
+                if let Some(error) = info.error {
+                    Err(tail_text(&error, 8))
+                } else if !info.initialized {
+                    Ok(Vec::new())
+                } else {
+                    let mut ids = info.snapshot_ids;
+                    ids.sort();
+                    ids.dedup();
+                    Ok(ids)
+                }
+            } else {
+                Err(tail_text(&result.text(), 8))
+            };
+            Message::Manage(ManageMessage::BackupsLoaded {
+                store_id,
+                result: outcome,
+            })
+        })
+    }
+
+    fn load_manage_snapshots(
+        &mut self,
+        store_id: String,
+        snapshot_id: String,
+    ) -> Task<Message> {
+        let Some(store) = self.config.store(&store_id).cloned() else {
+            self.manage.snapshots = LoadState::Error(fl!("task-store-missing"));
+            return Task::none();
+        };
+        let Some(resolved) = self.cli.resolved.clone() else {
+            self.manage.snapshots = LoadState::Error(fl!("store-need-cli"));
+            return Task::none();
+        };
+        let scratch = restore_scratch_dir(&store, &snapshot_id);
+        if let Err(error) = write_restore_prefs(&scratch, &store, &snapshot_id) {
+            self.manage.snapshots = LoadState::Error(error);
+            return Task::none();
+        }
+        self.manage.snapshots = LoadState::Loading;
+        self.manage.error = None;
+        let rt = self.runtime.clone();
+        let env = env_for_store(&store, &self.secrets.get(&store.id));
+        cosmic::task::future(async move {
+            let cmd = CliCommand {
+                program: resolved.path,
+                args: vec![
+                    "-background".to_string(),
+                    "list".to_string(),
+                    "-storage".to_string(),
+                    store.storage_name.clone(),
+                ],
+                cwd: scratch,
+                env,
+            };
+            let result = runtime::run_adhoc(&cmd, rt, "List revisions in store backup").await;
+            let outcome = if result.success {
+                Ok(cli::parse_snapshots(&result.lines))
+            } else {
+                Err(tail_text(&result.text(), 8))
+            };
+            Message::Manage(ManageMessage::SnapshotsLoaded {
+                store_id,
+                snapshot_id,
+                result: outcome,
+            })
+        })
+    }
+
+    fn jobs_prune_backup(
+        &self,
+        store_id: &str,
+        snapshot_id: &str,
+        keep: &str,
+    ) -> Result<Vec<QueuedJob>, String> {
+        let store = self
+            .config
+            .store(store_id)
+            .ok_or_else(|| "The store no longer exists.".to_string())?;
+        let program = self.cli_program()?;
+        let pairs = parse_keep_pairs(keep)?;
+        let scratch = restore_scratch_dir(store, snapshot_id);
+        write_restore_prefs(&scratch, store, snapshot_id)?;
+        let env = env_for_store(store, &self.secrets.get(&store.id));
+        let mut first_args = vec![
+            "-background".to_string(),
+            "prune".to_string(),
+            "-id".to_string(),
+            snapshot_id.to_string(),
+            "-storage".to_string(),
+            store.storage_name.clone(),
+        ];
+        for (count, days) in pairs {
+            first_args.push("-keep".into());
+            first_args.push(format!("{count}:{days}"));
+        }
+        let second_args = vec![
+            "-background".to_string(),
+            "prune".to_string(),
+            "-storage".to_string(),
+            store.storage_name.clone(),
+        ];
+        Ok(vec![
+            QueuedJob {
+                title: format!("Prune backup “{snapshot_id}” in “{}”", store.name),
+                kind: JobKind::Prune { second_pass: false },
+                task_id: None,
+                store_id: Some(store.id.clone()),
+                cmd: CliCommand {
+                    program: program.clone(),
+                    args: first_args,
+                    cwd: scratch.clone(),
+                    env: env.clone(),
+                },
+            },
+            QueuedJob {
+                title: format!("Clean up unreferenced chunks in “{}”", store.name),
+                kind: JobKind::Prune { second_pass: true },
+                task_id: None,
+                store_id: Some(store.id.clone()),
+                cmd: CliCommand {
+                    program,
+                    args: second_args,
+                    cwd: scratch,
+                    env,
+                },
+            },
+        ])
+    }
+
+    fn jobs_delete_backup(
+        &self,
+        store_id: &str,
+        snapshot_id: &str,
+        max_revision: u32,
+    ) -> Result<Vec<QueuedJob>, String> {
+        let store = self
+            .config
+            .store(store_id)
+            .ok_or_else(|| "The store no longer exists.".to_string())?;
+        let program = self.cli_program()?;
+        let scratch = restore_scratch_dir(store, snapshot_id);
+        write_restore_prefs(&scratch, store, snapshot_id)?;
+        let env = env_for_store(store, &self.secrets.get(&store.id));
+        let first_args = vec![
+            "-background".to_string(),
+            "prune".to_string(),
+            "-id".to_string(),
+            snapshot_id.to_string(),
+            "-r".to_string(),
+            format!("1-{max_revision}"),
+            "-exclusive".to_string(),
+            "-storage".to_string(),
+            store.storage_name.clone(),
+        ];
+        let second_args = vec![
+            "-background".to_string(),
+            "prune".to_string(),
+            "-storage".to_string(),
+            store.storage_name.clone(),
+        ];
+        let mut jobs = vec![
+            QueuedJob {
+                title: format!("Delete backup “{snapshot_id}” from “{}”", store.name),
+                kind: JobKind::DeleteBackup { second_pass: false },
+                task_id: None,
+                store_id: Some(store.id.clone()),
+                cmd: CliCommand {
+                    program: program.clone(),
+                    args: first_args,
+                    cwd: scratch.clone(),
+                    env: env.clone(),
+                },
+            },
+            QueuedJob {
+                title: format!("Clean up unreferenced chunks in “{}”", store.name),
+                kind: JobKind::DeleteBackup { second_pass: true },
+                task_id: None,
+                store_id: Some(store.id.clone()),
+                cmd: CliCommand {
+                    program,
+                    args: second_args,
+                    cwd: scratch,
+                    env,
+                },
+            },
+        ];
+        if let Some(cleanup) = self.cleanup_backup_target_job(store, snapshot_id, true)? {
+            jobs.push(cleanup);
+        }
+        Ok(jobs)
+    }
+
+    fn jobs_remove_empty_backup_target(
+        &self,
+        store_id: &str,
+        snapshot_id: &str,
+    ) -> Result<Vec<QueuedJob>, String> {
+        let store = self
+            .config
+            .store(store_id)
+            .ok_or_else(|| "The store no longer exists.".to_string())?;
+        match self.cleanup_backup_target_job(store, snapshot_id, false)? {
+            Some(job) => Ok(vec![job]),
+            None => Err(fl!("manage-delete-unsupported")),
+        }
+    }
+
+    fn cleanup_backup_target_job(
+        &self,
+        store: &Store,
+        snapshot_id: &str,
+        second_pass: bool,
+    ) -> Result<Option<QueuedJob>, String> {
+        let Some(cmd) = self.cleanup_target_command(store, snapshot_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(QueuedJob {
+            title: format!(
+                "Remove backup target “{snapshot_id}” from “{}”",
+                store.name
+            ),
+            kind: JobKind::DeleteBackup { second_pass },
+            task_id: None,
+            store_id: Some(store.id.clone()),
+            cmd,
+        }))
+    }
+
+    fn cleanup_target_command(
+        &self,
+        store: &Store,
+        snapshot_id: &str,
+    ) -> Result<Option<CliCommand>, String> {
+        validate_snapshot_id(snapshot_id)?;
+        if let Some(root) = local_storage_root(&store.url) {
+            return local_remove_target_command(&root, snapshot_id).map(Some);
+        }
+        let url = store.url.trim();
+        if url.starts_with("sftp://") || url.starts_with("sftpc://") {
+            #[cfg(unix)]
+            {
+                return self
+                    .sftp_remove_target_command(store, snapshot_id)
+                    .map(Some);
+            }
+            #[cfg(not(unix))]
+            {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
+    #[cfg(unix)]
+    fn sftp_remove_target_command(
+        &self,
+        store: &Store,
+        snapshot_id: &str,
+    ) -> Result<CliCommand, String> {
+        let target = parse_sftp_url(&store.url)
+            .ok_or_else(|| "Could not parse the SFTP storage URL.".to_string())?;
+        let base = target.path.trim_end_matches('/');
+        let remote_path = if base.is_empty() {
+            if target.path.starts_with('/') {
+                format!("/snapshots/{snapshot_id}")
+            } else {
+                format!("snapshots/{snapshot_id}")
+            }
+        } else {
+            format!("{base}/snapshots/{snapshot_id}")
+        };
+        if remote_path.contains(['\n', '\r']) {
+            return Err("The backup target path contains an unsupported newline.".into());
+        }
+        let scratch = restore_scratch_dir(store, snapshot_id);
+        std::fs::create_dir_all(&scratch)
+            .map_err(|error| format!("Could not create {}: {error}", scratch.display()))?;
+        let batch_path = scratch.join("remove-target.sftp");
+        let escaped = remote_path.replace('\\', "\\\\").replace('"', "\\\"");
+        std::fs::write(&batch_path, format!("rmdir \"{escaped}\"\n"))
+            .map_err(|error| format!("Could not write {}: {error}", batch_path.display()))?;
+        let askpass = ensure_askpass_script()?;
+        let data_dir = cli::app_data_dir();
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|error| format!("Could not create {}: {error}", data_dir.display()))?;
+        let known_hosts = cli::probe_repo_dir()
+            .join(".duplicacy")
+            .join("known_hosts");
+        if let Some(parent) = known_hosts.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+
+        let mut args = vec![
+            "-b".to_string(),
+            batch_path.display().to_string(),
+        ];
+        if target.port != 22 {
+            args.push("-P".into());
+            args.push(target.port.to_string());
+        }
+        let creds = self.secrets.get(&store.id);
+        if let Some(key_file) = creds.get("ssh_key_file").filter(|value| !value.is_empty()) {
+            args.push("-i".into());
+            args.push(key_file.clone());
+        }
+        args.push("-o".into());
+        args.push(format!(
+            "UserKnownHostsFile={}",
+            known_hosts.display()
+        ));
+        args.push("-o".into());
+        args.push("StrictHostKeyChecking=accept-new".into());
+        args.push("-o".into());
+        args.push("ConnectTimeout=15".into());
+        args.push("-o".into());
+        args.push("NumberOfPasswordPrompts=1".into());
+        args.push("-o".into());
+        args.push("BatchMode=no".into());
+        if target.user.is_empty() {
+            args.push(target.host);
+        } else {
+            args.push(format!("{}@{}", target.user, target.host));
+        }
+
+        let mut env = Vec::new();
+        if let Some(password) = creds
+            .get("ssh_password")
+            .filter(|value| !value.is_empty())
+        {
+            env.push((
+                "DUPLICACY_GUI_SSH_PASSWORD".to_string(),
+                password.clone(),
+            ));
+        }
+        if let Some(passphrase) = creds
+            .get("ssh_passphrase")
+            .filter(|value| !value.is_empty())
+        {
+            env.push((
+                "DUPLICACY_GUI_SSH_PASSPHRASE".to_string(),
+                passphrase.clone(),
+            ));
+        }
+        env.push((
+            "SSH_ASKPASS".to_string(),
+            askpass.display().to_string(),
+        ));
+        env.push(("SSH_ASKPASS_REQUIRE".to_string(), "force".to_string()));
+        env.push(("DISPLAY".to_string(), "duplicacy-gui".to_string()));
+
+        Ok(CliCommand {
+            program: PathBuf::from("sftp"),
+            args,
+            cwd: data_dir,
+            env,
+        })
     }
 
     // ------------------------------------------------------------------
@@ -2815,6 +3721,7 @@ impl AppModel {
             title: format!("Set up “{}”", task.name),
             kind: JobKind::InitTask,
             task_id: Some(task.id.clone()),
+            store_id: Some(store.id.clone()),
             cmd: CliCommand {
                 program,
                 args,
@@ -2862,6 +3769,7 @@ impl AppModel {
             title: format!("Back up “{}”", task.name),
             kind: JobKind::Backup,
             task_id: Some(task.id.clone()),
+            store_id: Some(store.id.clone()),
             cmd: CliCommand {
                 program,
                 args,
@@ -2894,6 +3802,7 @@ impl AppModel {
             title: format!("Check “{}”", task.name),
             kind: JobKind::Check,
             task_id: Some(task.id.clone()),
+            store_id: Some(store.id.clone()),
             cmd: CliCommand {
                 program,
                 args,
@@ -2936,6 +3845,7 @@ impl AppModel {
                 title: format!("Prune “{}”", task.name),
                 kind: JobKind::Prune { second_pass: false },
                 task_id: Some(task.id.clone()),
+                store_id: Some(store.id.clone()),
                 cmd: CliCommand {
                     program: program.clone(),
                     args: first_args,
@@ -2947,6 +3857,7 @@ impl AppModel {
                 title: format!("Clean up unreferenced chunks for “{}”", task.name),
                 kind: JobKind::Prune { second_pass: true },
                 task_id: Some(task.id.clone()),
+                store_id: Some(store.id.clone()),
                 cmd: CliCommand {
                     program,
                     args: second_args,
@@ -2961,13 +3872,15 @@ impl AppModel {
         if jobs.is_empty() {
             return Task::none();
         }
-        let mut start_job: Option<QueuedJob> = None;
+        let mut start_job: Option<(QueuedJob, std::sync::Arc<AtomicBool>)> = None;
         {
             let mut runtime = self.lock_runtime();
             for job in jobs {
                 if runtime.active.is_none() && runtime.queue.is_empty() && start_job.is_none() {
-                    runtime.active = Some(runtime::make_active(&job));
-                    start_job = Some(job);
+                    let active = runtime::make_active(&job);
+                    let cancel = active.cancel.clone();
+                    runtime.active = Some(active);
+                    start_job = Some((job, cancel));
                 } else {
                     runtime::log_line(
                         &self.runtime,
@@ -2979,15 +3892,19 @@ impl AppModel {
             }
         }
         match start_job {
-            Some(job) => self.spawn_job(job),
+            Some((job, cancel)) => self.spawn_job(job, cancel),
             None => Task::none(),
         }
     }
 
-    fn spawn_job(&mut self, job: QueuedJob) -> Task<Message> {
+    fn spawn_job(
+        &mut self,
+        job: QueuedJob,
+        cancel: std::sync::Arc<AtomicBool>,
+    ) -> Task<Message> {
         let rt = self.runtime.clone();
         cosmic::task::future(async move {
-            let outcome = runtime::run_job(job, rt).await;
+            let outcome = runtime::run_job(job, rt, cancel).await;
             Message::JobDone(Box::new(outcome))
         })
     }
@@ -2996,7 +3913,9 @@ impl AppModel {
         {
             let mut runtime = self.lock_runtime();
             runtime.active = None;
-            if outcome.success {
+            if outcome.cancelled {
+                runtime.last_error = None;
+            } else if outcome.success {
                 runtime.last_error = None;
                 runtime.last_success_at = Some(outcome.finished_at);
             } else {
@@ -3089,6 +4008,19 @@ impl AppModel {
                     self.notify("Prune failed", &message);
                 }
             }
+            JobKind::DeleteBackup { second_pass } => {
+                if outcome.success {
+                    let message = format!("{} finished", outcome.job.title);
+                    tasks.push(self.toast(message.clone()));
+                    if !second_pass {
+                        self.notify("Backup deleted", &message);
+                    }
+                } else {
+                    let message = format!("{} failed: {detail}", outcome.job.title);
+                    tasks.push(self.toast(message.clone()));
+                    self.notify("Delete failed", &message);
+                }
+            }
             JobKind::Check => {
                 if outcome.success {
                     tasks.push(self.toast(format!("Integrity check passed for “{task_name}”")));
@@ -3099,7 +4031,15 @@ impl AppModel {
                 }
             }
             JobKind::Restore => {
-                if outcome.success {
+                if outcome.cancelled {
+                    let message = format!(
+                        "{}: {}",
+                        fl!("restore-cancelled-short"),
+                        outcome.job.title
+                    );
+                    tasks.push(self.toast(message.clone()));
+                    self.notify("Restore cancelled", &message);
+                } else if outcome.success {
                     let message = format!("{} finished", outcome.job.title);
                     tasks.push(self.toast(message.clone()));
                     self.notify("Restore finished", &message);
@@ -3111,21 +4051,37 @@ impl AppModel {
             }
         }
 
+        if matches!(
+            outcome.job.kind,
+            JobKind::Backup | JobKind::Prune { .. } | JobKind::DeleteBackup { .. }
+        ) {
+            if let Some(store_id) = outcome.job.store_id.clone() {
+                self.invalidate_usage(&store_id, true);
+                if self.nav.active_data::<Page>() == Some(&Page::Stores) && !self.welcome.active {
+                    tasks.push(self.load_store_usage(store_id));
+                }
+            }
+        }
+
         // Start the next queued job, if any.
         let next_job = {
             let mut runtime = self.lock_runtime();
             if runtime.active.is_none() {
                 let next = runtime.queue.pop_front();
                 if let Some(job) = &next {
-                    runtime.active = Some(runtime::make_active(job));
+                    let active = runtime::make_active(job);
+                    let cancel = active.cancel.clone();
+                    runtime.active = Some(active);
+                    Some((job.clone(), cancel))
+                } else {
+                    None
                 }
-                next
             } else {
                 None
             }
         };
-        if let Some(job) = next_job {
-            tasks.push(self.spawn_job(job));
+        if let Some((job, cancel)) = next_job {
+            tasks.push(self.spawn_job(job, cancel));
         }
         Task::batch(tasks)
     }
@@ -3690,6 +4646,114 @@ fn prefs_status(repo_path: &str, store: &Store, snapshot_id: &str) -> PrefsState
     }
 }
 
+fn validate_snapshot_id(snapshot_id: &str) -> Result<(), String> {
+    if snapshot_id.is_empty()
+        || snapshot_id == "."
+        || snapshot_id == ".."
+        || snapshot_id.contains(['/', '\\', '\0', '\n', '\r'])
+    {
+        return Err(format!(
+            "The backup target name “{snapshot_id}” cannot be used as a directory name."
+        ));
+    }
+    Ok(())
+}
+
+fn local_storage_root(url: &str) -> Option<PathBuf> {
+    let url = url.trim();
+    for prefix in ["flat://", "samba://"] {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            return Some(PathBuf::from(rest));
+        }
+    }
+    if !url.contains("://") {
+        return Some(PathBuf::from(url));
+    }
+    None
+}
+
+fn local_remove_target_command(root: &Path, snapshot_id: &str) -> Result<CliCommand, String> {
+    let root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("Could not resolve the current directory: {error}"))?
+            .join(root)
+    };
+    let target = root.join("snapshots").join(snapshot_id);
+    let data_dir = cli::app_data_dir();
+    std::fs::create_dir_all(&data_dir)
+        .map_err(|error| format!("Could not create {}: {error}", data_dir.display()))?;
+    let target = target.display().to_string();
+    #[cfg(windows)]
+    let (program, args) = (
+        PathBuf::from("cmd"),
+        vec!["/C".to_string(), "rmdir".to_string(), target],
+    );
+    #[cfg(not(windows))]
+    let (program, args) = (
+        PathBuf::from("rmdir"),
+        vec!["--".to_string(), target],
+    );
+    Ok(CliCommand {
+        program,
+        args,
+        cwd: data_dir,
+        env: Vec::new(),
+    })
+}
+
+#[cfg(unix)]
+fn ensure_askpass_script() -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = cli::app_data_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not create {}: {error}", dir.display()))?;
+    let path = dir.join("ssh-askpass.sh");
+    let script = "#!/bin/sh\ncase \"$1\" in\n  *[Pp]assphrase*) printf '%s\\n' \"$DUPLICACY_GUI_SSH_PASSPHRASE\" ;;\n  *) printf '%s\\n' \"$DUPLICACY_GUI_SSH_PASSWORD\" ;;\nesac\n";
+    std::fs::write(&path, script)
+        .map_err(|error| format!("Could not write {}: {error}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .map_err(|error| format!("Could not secure {}: {error}", path.display()))?;
+    Ok(path)
+}
+
+struct SftpTarget {
+    user: String,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_sftp_url(url: &str) -> Option<SftpTarget> {
+    let rest = url
+        .trim()
+        .strip_prefix("sftp://")
+        .or_else(|| url.trim().strip_prefix("sftpc://"))?;
+    let (authority, path) = rest.split_once('/')?;
+    if authority.is_empty() || path.is_empty() {
+        return None;
+    }
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((user, host_port)) => (user.to_string(), host_port),
+        None => (String::new(), authority),
+    };
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((host, port)) => (host.to_string(), port.parse::<u16>().ok()?),
+        None => (host_port.to_string(), 22),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(SftpTarget {
+        user,
+        host,
+        port,
+        path: path.to_string(),
+    })
+}
+
 fn restore_scratch_dir(store: &Store, snapshot_id: &str) -> PathBuf {
     let safe = |value: &str| -> String {
         let cleaned: String = value
@@ -4135,6 +5199,35 @@ mod totals_tests {
 
     fn pattern_names<const N: usize>(items: [&str; N]) -> Vec<String> {
         items.into_iter().map(|s| s.replace(' ', "")).collect()
+    }
+
+    #[test]
+    fn parses_sftp_urls_for_target_cleanup() {
+        let target = parse_sftp_url("sftp://sftpuser@100.83.11.72/data").unwrap();
+        assert_eq!(target.user, "sftpuser");
+        assert_eq!(target.host, "100.83.11.72");
+        assert_eq!(target.port, 22);
+        assert_eq!(target.path, "data");
+        let target = parse_sftp_url("sftp://host:2222//srv/backups").unwrap();
+        assert_eq!(target.port, 2222);
+        assert_eq!(target.path, "/srv/backups");
+        assert!(parse_sftp_url("https://example.com/store").is_none());
+    }
+
+    #[test]
+    fn identifies_local_storage_paths_and_rejects_unsafe_target_ids() {
+        assert_eq!(
+            local_storage_root("/tmp/store"),
+            Some(PathBuf::from("/tmp/store"))
+        );
+        assert_eq!(
+            local_storage_root("samba:///mnt/share"),
+            Some(PathBuf::from("/mnt/share"))
+        );
+        assert!(local_storage_root("sftp://host/store").is_none());
+        assert!(validate_snapshot_id("home-backup").is_ok());
+        assert!(validate_snapshot_id("../other").is_err());
+        assert!(validate_snapshot_id("a/b").is_err());
     }
 
     #[test]

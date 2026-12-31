@@ -4,12 +4,14 @@ use crate::cli::{self, CliCommand, CliRunResult, parse_progress};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JobKind {
     Backup,
     Prune { second_pass: bool },
+    DeleteBackup { second_pass: bool },
     Check,
     Restore,
     InitTask,
@@ -20,6 +22,7 @@ pub struct QueuedJob {
     pub title: String,
     pub kind: JobKind,
     pub task_id: Option<String>,
+    pub store_id: Option<String>,
     pub cmd: CliCommand,
 }
 
@@ -31,6 +34,7 @@ pub struct ActiveJob {
     pub started_at: i64,
     pub status_line: String,
     pub progress: Option<f32>,
+    pub cancel: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +161,7 @@ pub fn make_active(job: &QueuedJob) -> ActiveJob {
         started_at: cli::now_epoch(),
         status_line: "Starting…".to_string(),
         progress: None,
+        cancel: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -164,12 +169,17 @@ pub fn make_active(job: &QueuedJob) -> ActiveJob {
 pub struct JobOutcome {
     pub job: QueuedJob,
     pub success: bool,
+    pub cancelled: bool,
     pub lines: Vec<String>,
     pub finished_at: i64,
 }
 
 /// Execute a queued job, streaming output into the shared runtime state.
-pub async fn run_job(job: QueuedJob, rt: Arc<Mutex<Runtime>>) -> JobOutcome {
+pub async fn run_job(
+    job: QueuedJob,
+    rt: Arc<Mutex<Runtime>>,
+    cancel: Arc<AtomicBool>,
+) -> JobOutcome {
     let cmd = &job.cmd;
     log_line(&rt, LogKind::Command, format!("$ {}", cmd.display()));
     if !cmd.env.is_empty() {
@@ -182,7 +192,7 @@ pub async fn run_job(job: QueuedJob, rt: Arc<Mutex<Runtime>>) -> JobOutcome {
     log_line(&rt, LogKind::Info, format!("  in: {}", cmd.cwd.display()));
 
     let rt_for_line = rt.clone();
-    let result = cli::run_streaming(cmd, move |line| {
+    let result = cli::run_streaming_cancellable(cmd, move |line| {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             if let Ok(mut runtime) = rt_for_line.lock() {
@@ -195,11 +205,13 @@ pub async fn run_job(job: QueuedJob, rt: Arc<Mutex<Runtime>>) -> JobOutcome {
             }
         }
         log_line(&rt_for_line, LogKind::Output, line);
-    })
+    }, Some(cancel))
     .await;
 
     let finished_at = cli::now_epoch();
-    if result.success {
+    if result.cancelled {
+        log_line(&rt, LogKind::Info, format!("■ {} cancelled", job.title));
+    } else if result.success {
         log_line(&rt, LogKind::Success, format!("✓ {}", job.title));
     } else {
         let detail = result
@@ -227,6 +239,7 @@ pub async fn run_job(job: QueuedJob, rt: Arc<Mutex<Runtime>>) -> JobOutcome {
     JobOutcome {
         job,
         success: result.success,
+        cancelled: result.cancelled,
         lines: result.lines,
         finished_at,
     }
