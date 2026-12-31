@@ -149,8 +149,8 @@ pub struct Schedule {
     /// Weekday numbers, Monday = 1 .. Sunday = 7.
     pub weekdays: Vec<u8>,
     pub run_prune: bool,
-    /// Retention policy, e.g. `7:30, 1:180` (keep 1 snapshot every 7 days
-    /// for snapshots older than 30 days).
+    /// Retention rules in `interval:age` days, ordered oldest age first, e.g.
+    /// `30:365, 7:30, 1:1` (monthly >1 year, weekly >1 month, daily >1 day).
     pub prune_keep: String,
     pub run_check: bool,
     pub check_files: bool,
@@ -254,25 +254,37 @@ pub fn env_for_store(
 
 pub fn parse_keep_pairs(input: &str) -> Result<Vec<(u32, u32)>, String> {
     let mut pairs = Vec::new();
+    let mut previous_age: Option<u32> = None;
     for part in input.split([',', ';', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
-        let (keep, days) = part
+        let (interval, age) = part
             .split_once(':')
-            .ok_or_else(|| format!("`{part}` should look like days:age, for example 7:30"))?;
-        let keep: u32 = keep
+            .ok_or_else(|| format!("`{part}` should look like interval:age, for example 30:365"))?;
+        let interval: u32 = interval
             .trim()
             .parse()
-            .map_err(|_| format!("`{part}` has an invalid snapshot count"))?;
-        let days: u32 = days
+            .map_err(|_| format!("`{part}` has an invalid interval"))?;
+        let age: u32 = age
             .trim()
             .parse()
             .map_err(|_| format!("`{part}` has an invalid age"))?;
-        if keep == 0 {
-            return Err(format!("`{part}` needs to keep at least one snapshot"));
+        if interval == 0 {
+            return Err(format!("`{part}` needs an interval of at least 1 day"));
         }
-        pairs.push((keep, days));
+        if age == 0 {
+            return Err(format!("`{part}` needs an age of at least 1 day"));
+        }
+        if let Some(previous) = previous_age {
+            if age >= previous {
+                return Err(format!(
+                    "`{part}`: rules must be ordered from oldest age to newest, e.g. 30:365, 7:30, 1:1"
+                ));
+            }
+        }
+        previous_age = Some(age);
+        pairs.push((interval, age));
     }
     if pairs.is_empty() {
-        return Err("Enter at least one retention rule, for example 7:30, 1:180".into());
+        return Err("Enter at least one retention rule, for example 30:365, 7:30, 1:1".into());
     }
     Ok(pairs)
 }
@@ -406,6 +418,23 @@ pub fn format_relative(epoch: i64) -> String {
         format!("{} h ago", diff / 3600)
     } else {
         format!("{} d ago", diff / 86400)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_policies_must_be_ordered_oldest_first() {
+        assert_eq!(
+            parse_keep_pairs("30:365, 7:30, 1:1").unwrap(),
+            vec![(30, 365), (7, 30), (1, 1)]
+        );
+        assert!(parse_keep_pairs("7:30, 1:180").is_err());
+        assert!(parse_keep_pairs("30:365, 7:30, 1:30").is_err());
+        assert!(parse_keep_pairs("7:0").is_err());
+        assert!(parse_keep_pairs("0:30").is_err());
     }
 }
 

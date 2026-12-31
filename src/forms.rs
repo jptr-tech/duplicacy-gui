@@ -520,7 +520,7 @@ impl ScheduleForm {
             weekdays: [true; 7],
             enabled: true,
             run_prune: false,
-            prune_keep: "7:30, 1:180".to_string(),
+            prune_keep: "30:365, 7:30, 1:1".to_string(),
             run_check: false,
             check_files: false,
             error: None,
@@ -551,7 +551,7 @@ impl ScheduleForm {
             enabled: schedule.enabled,
             run_prune: schedule.run_prune,
             prune_keep: if schedule.prune_keep.is_empty() {
-                "7:30, 1:180".to_string()
+                "30:365, 7:30, 1:1".to_string()
             } else {
                 schedule.prune_keep.clone()
             },
@@ -718,10 +718,10 @@ pub fn view_schedule_form<'a>(
     if form.run_prune {
         content = content.push(schedule_field(
             fl!("schedule-keep"),
-            widget::text_input("7:30, 1:180", form.prune_keep.as_str())
+            widget::text_input("30:365, 7:30, 1:1", form.prune_keep.as_str())
                 .on_input(ScheduleFormMessage::SetPruneKeep)
                 .width(Length::Fill),
-            Some("Rules like 7:30 keep one snapshot every 7 days for snapshots older than 30 days."),
+            Some("Rules are interval:age in days, oldest age first, e.g. 30:365, 7:30, 1:1."),
         ));
     }
 

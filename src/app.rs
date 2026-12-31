@@ -459,7 +459,7 @@ impl cosmic::Application for AppModel {
             store_form_context: StoreFormContext::Dialog,
             task_form: TaskForm::new(0),
             schedule_form: ScheduleForm::new(0),
-            prune_keep: "7:30, 1:180".to_string(),
+            prune_keep: "30:365, 7:30, 1:1".to_string(),
             prune_error: None,
             restore: RestoreState::default(),
             usage: BTreeMap::new(),
@@ -723,12 +723,12 @@ impl cosmic::Application for AppModel {
                         "Prune snapshots for “{task_name}” with a retention policy."
                     )))
                     .push(
-                        widget::text_input("7:30, 1:180", self.prune_keep.as_str())
+                        widget::text_input("30:365, 7:30, 1:1", self.prune_keep.as_str())
                             .on_input(Message::PruneKeepInput)
                             .width(Length::Fill),
                     )
                     .push(widget::text::caption(
-                        "Rules like 7:30 keep one snapshot every 7 days for snapshots older than 30 days. A second pass removes unreferenced chunks afterwards.",
+                        "Rules are interval:age in days, ordered from oldest age first: 30:365, 7:30, 1:1 keeps monthly snapshots older than a year, weekly older than a month, and daily older than a day. A second pass removes unreferenced chunks afterwards.",
                     ));
                 if let Some(error) = &self.prune_error {
                     content = content.push(views::error_box::<Message>(error.as_str()));
@@ -1156,7 +1156,7 @@ impl cosmic::Application for AppModel {
                     .find(|schedule| schedule.task_id == id && schedule.run_prune)
                     .map(|schedule| schedule.prune_keep.clone())
                     .filter(|keep| !keep.is_empty())
-                    .unwrap_or_else(|| "7:30, 1:180".to_string());
+                    .unwrap_or_else(|| "30:365, 7:30, 1:1".to_string());
                 self.prune_keep = default_keep;
                 self.prune_error = None;
                 self.dialog = DialogState::Prune { task_id: id };
@@ -3192,7 +3192,7 @@ impl AppModel {
         match message {
             ManageMessage::Open(store_id) => {
                 self.manage.reset_for_store(Some(store_id.clone()));
-                self.manage.keep = "7:30, 1:180".to_string();
+                self.manage.keep = "30:365, 7:30, 1:1".to_string();
                 self.dialog = DialogState::StoreManage;
                 return self.load_manage_backups(store_id);
             }

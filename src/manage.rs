@@ -20,7 +20,7 @@ impl Default for StoreManageState {
             backups: LoadState::Idle,
             selected_backup: None,
             snapshots: LoadState::Idle,
-            keep: "7:30, 1:180".to_string(),
+            keep: "30:365, 7:30, 1:1".to_string(),
             error: None,
         }
     }

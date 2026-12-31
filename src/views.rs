@@ -1714,7 +1714,7 @@ pub fn view_store_manage(app: &AppModel) -> Element<'_, Message> {
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .push(
-                    widget::text_input("7:30, 1:180", state.keep.as_str())
+                    widget::text_input("30:365, 7:30, 1:1", state.keep.as_str())
                         .on_input(|value| Message::Manage(ManageMessage::SetKeep(value)))
                         .width(Length::Fill),
                 )
