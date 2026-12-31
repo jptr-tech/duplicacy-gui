@@ -48,7 +48,7 @@ flatpak-cargo-sources:
     "$scratch/.venv/bin/python" -m pip install -q 'aiohttp>=3.9.5,<4' 'tomlkit>=0.13.3,<1'
     "$scratch/.venv/bin/python" "$scratch/generator.py" Cargo.lock -o flatpak/cargo-sources.json
 
-# Build, install, and run the Flatpak.
+# Build and install the Flatpak.
 flatpak:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -57,7 +57,6 @@ flatpak:
     fi
     flatpak-builder --user --install --force-clean --assumeyes --disable-rofiles-fuse \
         --state-dir=.flatpak-builder .flatpak-builder/build-dir {{manifest}}
-    flatpak run {{appid}}
 
 # Build an installable Flatpak bundle under dist/.
 flatpak-bundle:
