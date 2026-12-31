@@ -97,10 +97,17 @@ pub struct Task {
     pub hash: bool,
     pub chunk_size: String,
     pub zstd: bool,
+    /// Erasure coding shards as `data:parity`, e.g. `5:2`. Empty disables it.
+    #[serde(default = "default_erasure_coding")]
+    pub erasure_coding: String,
     pub imported: bool,
     pub init_pending: bool,
     pub setup_error: Option<String>,
     pub last_result: Option<BackupResult>,
+}
+
+pub fn default_erasure_coding() -> String {
+    "5:1".to_string()
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

@@ -26,6 +26,7 @@ pub struct TaskForm {
     pub hash: bool,
     pub chunk_idx: usize,
     pub zstd: bool,
+    pub erasure_coding: String,
     pub show_advanced: bool,
     pub error: Option<String>,
 }
@@ -44,6 +45,7 @@ impl TaskForm {
             hash: false,
             chunk_idx: 0,
             zstd: false,
+            erasure_coding: crate::config::default_erasure_coding(),
             show_advanced: false,
             error: None,
         }
@@ -71,6 +73,7 @@ impl TaskForm {
             hash: task.hash,
             chunk_idx,
             zstd: task.zstd,
+            erasure_coding: task.erasure_coding.clone(),
             show_advanced: false,
             error: None,
         }
@@ -149,6 +152,24 @@ impl TaskForm {
             return Err("The backup ID can only contain letters, numbers, dots, dashes, and underscores.".into());
         }
 
+        let erasure_coding = self.erasure_coding.trim().to_string();
+        if !erasure_coding.is_empty() {
+            let valid = erasure_coding
+                .split_once(':')
+                .and_then(|(data, parity)| {
+                    Some((data.trim().parse::<u32>().ok()?, parity.trim().parse::<u32>().ok()?))
+                })
+                .is_some_and(|(data, parity)| {
+                    (1..=256).contains(&data) && parity >= 1 && parity <= data
+                });
+            if !valid {
+                return Err(
+                    "Erasure coding must be data:parity like 5:1 (1-256 data shards, parity between 1 and data)."
+                        .into(),
+                );
+            }
+        }
+
         if let Some(editing_id) = &self.editing_id {
             let original = existing
                 .iter()
@@ -196,6 +217,7 @@ impl TaskForm {
             hash: self.hash,
             chunk_size: CHUNK_SIZES[self.chunk_idx.min(CHUNK_SIZES.len() - 1)].to_string(),
             zstd: self.zstd,
+            erasure_coding,
             imported: false,
             init_pending: true,
             setup_error: None,
@@ -389,6 +411,25 @@ pub fn view_task_form<'a>(form: &'a TaskForm, stores: &'a [Store]) -> Element<'a
                     .description("Compress chunks with zstd before uploading. Requires Duplicacy 3.3 or newer.")
                     .control(widget::toggler(form.zstd).on_toggle(TaskFormMessage::SetZstd)),
             );
+
+            let ec_enabled = !form.erasure_coding.trim().is_empty();
+            content = content.push(
+                widget::settings::item::builder("Erasure coding")
+                    .description("Add parity shards so damaged chunks can be recovered. Enabled by default for fault tolerance.")
+                    .control(
+                        widget::toggler(ec_enabled)
+                            .on_toggle(TaskFormMessage::SetErasureCodingEnabled),
+                    ),
+            );
+            if ec_enabled {
+                content = content.push(form_field(
+                    "Erasure coding shards",
+                    widget::text_input("5:1", form.erasure_coding.as_str())
+                        .on_input(TaskFormMessage::SetErasureCoding)
+                        .width(Length::Fill),
+                    Some("data:parity shards. 5:1 (default) tolerates 1 damaged shard and uses ~20% extra space; 5:2 tolerates 2 (~40%), 8:2 uses ~25% for 2."),
+                ));
+            }
         }
 
         content = content.push(
@@ -447,6 +488,8 @@ pub enum TaskFormMessage {
     SetHash(bool),
     SetChunk(usize),
     SetZstd(bool),
+    SetErasureCodingEnabled(bool),
+    SetErasureCoding(String),
     ToggleAdvanced,
     Submit,
     Cancel,

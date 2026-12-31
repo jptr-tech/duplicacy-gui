@@ -1920,6 +1920,7 @@ impl AppModel {
                     hash: false,
                     chunk_size: "4M".to_string(),
                     zstd: false,
+                    erasure_coding: crate::config::default_erasure_coding(),
                     imported: true,
                     init_pending: true,
                     setup_error: None,
@@ -1989,6 +1990,18 @@ impl AppModel {
             TaskFormMessage::SetHash(value) => self.task_form.hash = value,
             TaskFormMessage::SetChunk(index) => self.task_form.chunk_idx = index,
             TaskFormMessage::SetZstd(value) => self.task_form.zstd = value,
+            TaskFormMessage::SetErasureCodingEnabled(enabled) => {
+                if enabled {
+                    if self.task_form.erasure_coding.trim().is_empty() {
+                        self.task_form.erasure_coding = crate::config::default_erasure_coding();
+                    }
+                } else {
+                    self.task_form.erasure_coding.clear();
+                }
+            }
+            TaskFormMessage::SetErasureCoding(value) => {
+                self.task_form.erasure_coding = value;
+            }
             TaskFormMessage::ToggleAdvanced => {
                 self.task_form.show_advanced = !self.task_form.show_advanced;
             }
@@ -2629,6 +2642,11 @@ impl AppModel {
         }
         if task.zstd {
             args.push("-zstd".into());
+        }
+        let erasure_coding = task.erasure_coding.trim();
+        if !erasure_coding.is_empty() {
+            args.push("-erasure-coding".into());
+            args.push(erasure_coding.to_string());
         }
         args.push(task.snapshot_id.clone());
         args.push(store.url.clone());

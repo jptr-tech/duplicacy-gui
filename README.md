@@ -16,7 +16,9 @@ nothing is hidden from you.
   Storj, WebDAV, Samba, Dropbox, Google Drive, OneDrive, or any custom Duplicacy URL.
 - **Tasks** — just pick a folder and a task name; the backup ID is auto-generated as
   `<hostname>-<folder>` (e.g. `1040g11-home`). The store, backup ID, tag, threads, hash
-  detection, chunk size, and zstd compression live under **Advanced settings**.
+  detection, chunk size, zstd compression, and **Erasure coding** live under **Advanced settings**.
+  Erasure coding is enabled by default (`5:1` data:parity shards — tolerates one damaged shard,
+  ~20% extra storage; can be changed or disabled there).
 - **Excludes & filters** — an interactive folder tree lets you expand directories and click
   Exclude on files or folders, alongside an editable pattern list (Duplicacy wildcard and
   regex syntax) with quick-add presets for caches, Trash, node_modules, .git, and temp files.
