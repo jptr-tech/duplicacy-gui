@@ -255,7 +255,7 @@ pub enum Message {
     RunScheduleNow(String),
     // Restore
     Restore(RestoreMessage),
-    CancelRestore,
+    CancelActiveJob,
     // Settings
     SetStartAtLogin(bool),
     StartAtLoginApplied(Result<(), String>),
@@ -606,8 +606,14 @@ impl cosmic::Application for AppModel {
                 .into(),
         };
         let queued = runtime.queue.len();
-        let restore_active = active.kind == JobKind::Restore
-            && !active.cancel.load(Ordering::Relaxed);
+        let can_cancel = !active.cancel.load(Ordering::Relaxed);
+        let cancel_label = if active.kind == JobKind::Restore {
+            fl!("restore-cancel")
+        } else if active.task_id.is_some() {
+            fl!("task-cancel")
+        } else {
+            fl!("cancel")
+        };
         let mut row = widget::row::with_capacity(5)
             .spacing(12)
             .align_y(Alignment::Center)
@@ -620,12 +626,12 @@ impl cosmic::Application for AppModel {
         if queued > 0 {
             row = row.push(widget::text::caption(format!("{queued} queued")));
         }
-        if restore_active {
+        if can_cancel {
             row = row.push(
-                widget::button::destructive(fl!("restore-cancel"))
+                widget::button::destructive(cancel_label)
                     .height(Length::Fixed(24.0))
                     .padding([0, 10])
-                    .on_press(Message::CancelRestore),
+                    .on_press(Message::CancelActiveJob),
             );
         }
         Some(widget::container(row).padding([0, 16]).into())
@@ -1231,7 +1237,7 @@ impl cosmic::Application for AppModel {
             Message::RunScheduleNow(id) => return self.run_schedule_now(&id),
             // ---------- Restore ----------
             Message::Restore(message) => return self.update_restore(message),
-            Message::CancelRestore => return self.cancel_restore(),
+            Message::CancelActiveJob => return self.cancel_active_job(),
             // ---------- Settings ----------
             Message::SetStartAtLogin(enabled) => {
                 self.config.settings.start_at_login = enabled;
@@ -2510,41 +2516,57 @@ impl AppModel {
     // Restore
     // ------------------------------------------------------------------
 
-    fn cancel_restore(&mut self) -> Task<Message> {
-        let (title, removed) = {
+    fn cancel_active_job(&mut self) -> Task<Message> {
+        let (title, removed, restore) = {
             let mut runtime = self.lock_runtime();
             let Some(active) = runtime.active.as_mut() else {
                 return Task::none();
             };
-            if active.kind != JobKind::Restore {
-                return Task::none();
-            }
             if active.cancel.swap(true, Ordering::Relaxed) {
                 return Task::none();
             }
-            active.status_line = fl!("restore-cancelling");
+            let restore = active.kind == JobKind::Restore;
+            active.status_line = if restore {
+                fl!("restore-cancelling")
+            } else {
+                fl!("task-cancelling")
+            };
             let title = active.title.clone();
-            let removed = runtime
-                .queue
-                .iter()
-                .filter(|job| job.kind == JobKind::Restore)
-                .count();
-            runtime.queue.retain(|job| job.kind != JobKind::Restore);
-            (title, removed)
+            let task_id = active.task_id.clone();
+            let store_id = active.store_id.clone();
+            let before = runtime.queue.len();
+            if restore {
+                runtime.queue.retain(|job| job.kind != JobKind::Restore);
+            } else if let Some(task_id) = task_id.as_deref() {
+                runtime
+                    .queue
+                    .retain(|job| job.task_id.as_deref() != Some(task_id));
+            } else if let Some(store_id) = store_id.as_deref() {
+                runtime.queue.retain(|job| {
+                    !(job.task_id.is_none() && job.store_id.as_deref() == Some(store_id))
+                });
+            }
+            let removed = before.saturating_sub(runtime.queue.len());
+            (title, removed, restore)
         };
         if removed > 0 {
             runtime::log_line(
                 &self.runtime,
                 LogKind::Info,
-                format!("Removed {removed} queued restore(s)"),
+                format!("Removed {removed} queued job(s)"),
             );
         }
+        let label = if restore {
+            fl!("restore-cancelling")
+        } else {
+            fl!("task-cancelling")
+        };
         runtime::log_line(
             &self.runtime,
             LogKind::Info,
-            format!("Cancelling restore: {title}"),
+            format!("Cancelling {}: {title}", if restore { "restore" } else { "task" }),
         );
-        self.toast(fl!("restore-cancelling"))
+        self.toast(label)
     }
 
     fn update_restore(&mut self, message: RestoreMessage) -> Task<Message> {
@@ -3958,35 +3980,41 @@ impl AppModel {
 
         match outcome.job.kind {
             JobKind::Backup => {
-                let revision = cli::parse_backup_revision(&outcome.lines);
-                let summary = if outcome.success {
-                    match revision {
-                        Some(revision) => format!("Revision {revision} created"),
-                        None => "Backup completed".to_string(),
-                    }
+                if outcome.cancelled {
+                    let message = format!("Backup of “{task_name}” cancelled");
+                    tasks.push(self.toast(message.clone()));
+                    self.notify("Backup cancelled", &message);
                 } else {
-                    tail_text(&detail, 1)
-                };
-                if let Some(task_id) = &outcome.job.task_id {
-                    if let Some(task) = self.config.task_mut(task_id) {
-                        task.last_result = Some(BackupResult {
-                            success: outcome.success,
-                            revision,
-                            finished_at: outcome.finished_at,
-                            summary: summary.clone(),
-                        });
+                    let revision = cli::parse_backup_revision(&outcome.lines);
+                    let summary = if outcome.success {
+                        match revision {
+                            Some(revision) => format!("Revision {revision} created"),
+                            None => "Backup completed".to_string(),
+                        }
+                    } else {
+                        tail_text(&detail, 1)
+                    };
+                    if let Some(task_id) = &outcome.job.task_id {
+                        if let Some(task) = self.config.task_mut(task_id) {
+                            task.last_result = Some(BackupResult {
+                                success: outcome.success,
+                                revision,
+                                finished_at: outcome.finished_at,
+                                summary: summary.clone(),
+                            });
+                        }
                     }
-                }
-                tasks.push(self.save_config_toast());
-                if outcome.success {
-                    tasks.push(self.toast(format!("Backup of “{task_name}” completed ({summary})")));
-                    self.notify(
-                        "Backup completed",
-                        &format!("“{task_name}” — {summary}"),
-                    );
-                } else {
-                    tasks.push(self.toast(format!("Backup of “{task_name}” failed: {detail}")));
-                    self.notify("Backup failed", &format!("“{task_name}”: {detail}"));
+                    tasks.push(self.save_config_toast());
+                    if outcome.success {
+                        tasks.push(self.toast(format!("Backup of “{task_name}” completed ({summary})")));
+                        self.notify(
+                            "Backup completed",
+                            &format!("“{task_name}” — {summary}"),
+                        );
+                    } else {
+                        tasks.push(self.toast(format!("Backup of “{task_name}” failed: {detail}")));
+                        self.notify("Backup failed", &format!("“{task_name}”: {detail}"));
+                    }
                 }
             }
             JobKind::InitTask => {
@@ -3995,13 +4023,17 @@ impl AppModel {
                         task.init_pending = false;
                         if outcome.success {
                             task.setup_error = None;
+                        } else if outcome.cancelled {
+                            task.setup_error = Some("Cancelled by user.".into());
                         } else {
                             task.setup_error = Some(tail_text(&outcome.lines.join("\n"), 3));
                         }
                     }
                 }
                 tasks.push(self.save_config_toast());
-                if outcome.success {
+                if outcome.cancelled {
+                    tasks.push(self.toast(format!("Setting up “{task_name}” cancelled")));
+                } else if outcome.success {
                     tasks.push(self.toast(format!("Task “{task_name}” is ready")));
                 } else {
                     tasks.push(self.toast(format!("Setting up “{task_name}” failed: {detail}")));
@@ -4012,7 +4044,9 @@ impl AppModel {
                 }
             }
             JobKind::Prune { .. } => {
-                if outcome.success {
+                if outcome.cancelled {
+                    tasks.push(self.toast(format!("{} cancelled", outcome.job.title)));
+                } else if outcome.success {
                     let message = format!("{} finished", outcome.job.title);
                     tasks.push(self.toast(message));
                 } else {
@@ -4022,7 +4056,9 @@ impl AppModel {
                 }
             }
             JobKind::DeleteBackup { second_pass } => {
-                if outcome.success {
+                if outcome.cancelled {
+                    tasks.push(self.toast(format!("{} cancelled", outcome.job.title)));
+                } else if outcome.success {
                     let message = format!("{} finished", outcome.job.title);
                     tasks.push(self.toast(message.clone()));
                     if !second_pass {
@@ -4035,7 +4071,11 @@ impl AppModel {
                 }
             }
             JobKind::Check => {
-                if outcome.success {
+                if outcome.cancelled {
+                    tasks.push(self.toast(format!(
+                        "Integrity check cancelled for “{task_name}”"
+                    )));
+                } else if outcome.success {
                     tasks.push(self.toast(format!("Integrity check passed for “{task_name}”")));
                 } else {
                     let message = format!("Integrity check failed for “{task_name}”: {detail}");

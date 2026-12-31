@@ -1949,14 +1949,22 @@ pub fn view_activity(app: &AppModel) -> Element<'_, Message> {
                         runtime.queue.len()
                     ))),
             );
-        if active.kind == runtime::JobKind::Restore
-            && !active
-                .cancel
-                .load(std::sync::atomic::Ordering::Relaxed)
+        if !active
+            .cancel
+            .load(std::sync::atomic::Ordering::Relaxed)
         {
+            let cancel_label = if active.kind == runtime::JobKind::Restore {
+                fl!("restore-cancel")
+            } else if active.task_id.is_some() {
+                fl!("task-cancel")
+            } else {
+                fl!("cancel")
+            };
             active_row = active_row.push(
-                widget::button::destructive(fl!("restore-cancel"))
-                    .on_press(Message::CancelRestore),
+                widget::button::destructive(cancel_label)
+                    .height(Length::Fixed(24.0))
+                    .padding([0, 10])
+                    .on_press(Message::CancelActiveJob),
             );
         }
         column = column.push(active_row);
