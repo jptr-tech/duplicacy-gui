@@ -1,5 +1,10 @@
 # Duplicacy GUI
 
+<p align="center">
+  <img src="static/screenshot1.png" width="49%" alt="Stores view with storage usage chart" />
+  <img src="static/screenshot2.png" width="49%" alt="Tasks view" />
+</p>
+
 A lovely, modern, COSMIC desktop front-end for the [Duplicacy](https://duplicacy.com/) backup CLI.
 
 > Duplicacy GUI is a transparent wrapper around the real `duplicacy` binary.
