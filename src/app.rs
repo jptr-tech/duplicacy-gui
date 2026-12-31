@@ -10,7 +10,7 @@ use crate::config::{
 use crate::fl;
 use crate::filters;
 use crate::forms::{self, ScheduleForm, ScheduleFormMessage, TaskForm, TaskFormMessage};
-use crate::restore::{LoadState, RestoreMessage, RestoreState};
+use crate::restore::{LoadState, RestoreMessage, RestoreState, RestoreTree};
 use crate::runtime::{self, JobKind, JobOutcome, LogKind, QueuedJob, Runtime};
 use crate::secrets::Secrets;
 use crate::store_form::{
@@ -2362,8 +2362,9 @@ impl AppModel {
                 ) {
                     self.restore.snapshots = LoadState::Idle;
                     self.restore.selected_revision = None;
-                    self.restore.files = LoadState::Idle;
-                    self.restore.selected_files.clear();
+                    self.restore.tree = LoadState::Idle;
+                    self.restore.expanded_dirs.clear();
+                    self.restore.selected_entries.clear();
                     self.restore.error = None;
                     return self.load_snapshots(store_id, snapshot_id);
                 }
@@ -2374,8 +2375,9 @@ impl AppModel {
                     self.restore.snapshot_id.clone(),
                 ) {
                     self.restore.selected_revision = Some(revision);
-                    self.restore.selected_files.clear();
-                    self.restore.files = LoadState::Idle;
+                    self.restore.tree = LoadState::Idle;
+                    self.restore.expanded_dirs.clear();
+                    self.restore.selected_entries.clear();
                     self.restore.error = None;
                     return self.load_files(store_id, snapshot_id, revision);
                 }
@@ -2392,21 +2394,45 @@ impl AppModel {
                 }
             }
             RestoreMessage::SetFilter(value) => self.restore.filter = value,
-            RestoreMessage::ToggleFile(path) => {
-                if !self.restore.selected_files.remove(&path) {
-                    self.restore.selected_files.insert(path);
+            RestoreMessage::ToggleDir(path) => {
+                if !self.restore.expanded_dirs.remove(&path) {
+                    self.restore.expanded_dirs.insert(path);
+                }
+            }
+            RestoreMessage::ToggleEntry(path) => {
+                let prefix = format!("{path}/");
+                if self.restore.selected_entries.remove(&path) {
+                    self.restore
+                        .selected_entries
+                        .retain(|entry| !entry.starts_with(&prefix));
+                } else {
+                    self.restore
+                        .selected_entries
+                        .retain(|entry| !entry.starts_with(&prefix));
+                    self.restore.selected_entries.insert(path);
                 }
             }
             RestoreMessage::SelectAllVisible => {
-                let paths: Vec<String> = self
-                    .restore
-                    .visible_files()
-                    .into_iter()
-                    .map(|file| file.path.clone())
-                    .collect();
-                self.restore.selected_files.extend(paths);
+                if let LoadState::Loaded(tree) = &self.restore.tree {
+                    if self.restore.filter.trim().is_empty() {
+                        let paths: Vec<String> = tree
+                            .roots
+                            .iter()
+                            .map(|node| node.path.clone())
+                            .collect();
+                        self.restore.selected_entries.extend(paths);
+                    } else {
+                        let filter = self.restore.filter.clone();
+                        let paths: Vec<String> = tree
+                            .matching_files(&filter)
+                            .into_iter()
+                            .map(|(path, _)| path.to_string())
+                            .collect();
+                        self.restore.selected_entries.extend(paths);
+                    }
+                }
             }
-            RestoreMessage::ClearFiles => self.restore.selected_files.clear(),
+            RestoreMessage::ClearFiles => self.restore.selected_entries.clear(),
             RestoreMessage::SetDestination(value) => self.restore.destination = value,
             RestoreMessage::BrowseDestination => {
                 return Self::pick_folder(FolderTarget::RestoreDest, fl!("restore-choose-folder"));
@@ -2457,8 +2483,8 @@ impl AppModel {
                     && self.restore.snapshot_id.as_deref() == Some(snapshot_id.as_str())
                     && self.restore.selected_revision == Some(revision)
                 {
-                    self.restore.files = match result {
-                        Ok(files) => LoadState::Loaded(files),
+                    self.restore.tree = match result {
+                        Ok(tree) => LoadState::Loaded(tree),
                         Err(error) => LoadState::Error(error),
                     };
                 }
@@ -2553,7 +2579,9 @@ impl AppModel {
         }
         self.restore.snapshots = LoadState::Loading;
         self.restore.selected_revision = None;
-        self.restore.files = LoadState::Idle;
+        self.restore.tree = LoadState::Idle;
+        self.restore.expanded_dirs.clear();
+        self.restore.selected_entries.clear();
         self.restore.error = None;
         let rt = self.runtime.clone();
         let env = env_for_store(&store, &self.secrets.get(&store.id));
@@ -2590,19 +2618,19 @@ impl AppModel {
         revision: u32,
     ) -> Task<Message> {
         let Some(store) = self.config.store(&store_id).cloned() else {
-            self.restore.files = LoadState::Error(fl!("task-store-missing"));
+            self.restore.tree = LoadState::Error(fl!("task-store-missing"));
             return Task::none();
         };
         let Some(resolved) = self.cli.resolved.clone() else {
-            self.restore.files = LoadState::Error(fl!("store-need-cli"));
+            self.restore.tree = LoadState::Error(fl!("store-need-cli"));
             return Task::none();
         };
         let scratch = restore_scratch_dir(&store, &snapshot_id);
         if let Err(error) = write_restore_prefs(&scratch, &store, &snapshot_id) {
-            self.restore.files = LoadState::Error(error);
+            self.restore.tree = LoadState::Error(error);
             return Task::none();
         }
-        self.restore.files = LoadState::Loading;
+        self.restore.tree = LoadState::Loading;
         let rt = self.runtime.clone();
         let env = env_for_store(&store, &self.secrets.get(&store.id));
         cosmic::task::future(async move {
@@ -2622,7 +2650,8 @@ impl AppModel {
             };
             let result = runtime::run_adhoc(&cmd, rt, "List files in snapshot").await;
             let outcome = if result.success {
-                Ok(cli::parse_files(&result.lines))
+                let files = cli::parse_files(&result.lines);
+                Ok(RestoreTree::from_files(&files))
             } else {
                 Err(tail_text(&result.text(), 8))
             };
@@ -2682,7 +2711,10 @@ impl AppModel {
             self.restore.error = Some(error);
             return Task::none();
         }
-        let patterns: Vec<String> = self.restore.selected_files.iter().cloned().collect();
+        let patterns = match &self.restore.tree {
+            LoadState::Loaded(tree) => tree.patterns_for(&self.restore.selected_entries),
+            _ => Vec::new(),
+        };
         let mut args = vec![
             "-background".to_string(),
             "restore".to_string(),

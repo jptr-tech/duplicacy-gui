@@ -6,7 +6,7 @@ use crate::config::{
     Schedule, Store, Task, describe_schedule, format_future, format_local_time, format_relative,
 };
 use crate::fl;
-use crate::restore::{LoadState, RestoreMessage};
+use crate::restore::{LoadState, RestoreMessage, RestoreNode};
 use crate::runtime;
 use crate::store_form::Provider;
 use cosmic::Element;
@@ -759,11 +759,131 @@ pub fn view_restore(app: &AppModel) -> Element<'_, Message> {
     content.into()
 }
 
+fn restore_selected_file_count(
+    nodes: &[RestoreNode],
+    selected: &std::collections::BTreeSet<String>,
+    ancestor_selected: bool,
+) -> usize {
+    nodes
+        .iter()
+        .map(|node| {
+            let effective = ancestor_selected || selected.contains(&node.path);
+            if node.is_dir {
+                restore_selected_file_count(&node.children, selected, effective)
+            } else if effective {
+                1
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
+fn restore_path_selected(selected: &std::collections::BTreeSet<String>, path: &str) -> bool {
+    if selected.contains(path) {
+        return true;
+    }
+    for (index, byte) in path.bytes().enumerate() {
+        if byte == b'/' && selected.contains(&path[..index]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn restore_short_name(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
+    } else {
+        let mut out: String = value.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn restore_tree_rows<'a>(
+    nodes: &'a [RestoreNode],
+    expanded: &'a std::collections::BTreeSet<String>,
+    selected: &'a std::collections::BTreeSet<String>,
+    ancestor_selected: bool,
+    depth: usize,
+) -> Element<'a, Message> {
+    let mut column = widget::column::with_capacity(nodes.len())
+        .spacing(2)
+        .width(Length::Fill);
+    for node in nodes {
+        let effective = ancestor_selected || selected.contains(&node.path);
+        let locked_by_parent =
+            ancestor_selected && !selected.contains(&node.path);
+        let mut row = widget::row::with_capacity(6)
+            .spacing(5)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+        if depth > 0 {
+            row = row.push(
+                widget::space::horizontal().width(Length::Fixed(depth as f32 * 14.0)),
+            );
+        }
+        if node.is_dir {
+            let is_expanded = expanded.contains(&node.path);
+            row = row.push(
+                widget::button::text(if is_expanded { "▾" } else { "▸" }).on_press(
+                    Message::Restore(RestoreMessage::ToggleDir(node.path.clone())),
+                ),
+            );
+        } else {
+            row = row.push(widget::space::horizontal().width(Length::Fixed(22.0)));
+        }
+        let toggle = if locked_by_parent {
+            None
+        } else {
+            Some(Message::Restore(RestoreMessage::ToggleEntry(
+                node.path.clone(),
+            )))
+        };
+        row = row.push(
+            widget::Checkbox::new(effective).on_toggle_maybe(toggle.map(|message| {
+                move |_| message.clone()
+            })),
+        );
+        row = row.push(
+            widget::icon::from_name(if node.is_dir {
+                "folder-symbolic"
+            } else {
+                "text-x-generic-symbolic"
+            })
+            .size(18)
+            .icon(),
+        );
+        let max_name_chars = 34usize.saturating_sub(depth * 2).max(12);
+        row = row.push(
+            widget::text::body(restore_short_name(&node.name, max_name_chars))
+                .width(Length::Fill),
+        );
+        row = row.push(widget::text::caption(cli::human_size(node.size)));
+        column = column.push(
+            widget::container(row)
+                .width(Length::Fill)
+                .clip(true),
+        );
+        if node.is_dir && expanded.contains(&node.path) && !node.children.is_empty() {
+            column = column.push(restore_tree_rows(
+                &node.children,
+                expanded,
+                selected,
+                effective,
+                depth + 1,
+            ));
+        }
+    }
+    column.into()
+}
+
 fn view_restore_files(app: &AppModel) -> Element<'_, Message> {
     let mut body = widget::column::with_capacity(8).spacing(10);
     body = body.push(widget::text::title3(fl!("restore-files-title")));
 
-    match &app.restore.files {
+    match &app.restore.tree {
         LoadState::Idle | LoadState::Loading => {
             body = body.push(
                 widget::row::with_capacity(2)
@@ -785,9 +905,13 @@ fn view_restore_files(app: &AppModel) -> Element<'_, Message> {
                     ),
             );
         }
-        LoadState::Loaded(files) => {
-            let visible = app.restore.visible_files();
-            let total_size: u64 = files.iter().map(|file| file.size).sum();
+        LoadState::Loaded(tree) => {
+            let matching = tree.matching_files(&app.restore.filter);
+            let selected_count = restore_selected_file_count(
+                &tree.roots,
+                &app.restore.selected_entries,
+                false,
+            );
             body = body.push(
                 widget::row::with_capacity(4)
                     .spacing(10)
@@ -810,40 +934,62 @@ fn view_restore_files(app: &AppModel) -> Element<'_, Message> {
                     ),
             );
             body = body.push(widget::text::caption(format!(
-                "{} files · {} · {} selected",
-                files.len(),
-                cli::human_size(total_size),
-                app.restore.selected_files.len()
+                "{} files · {} · {selected_count} selected",
+                tree.total_files,
+                cli::human_size(tree.total_size)
             )));
 
-            let mut list = widget::column::with_capacity(visible.len().min(500) + 1).spacing(4);
-            for file in visible.iter().take(500) {
-                let path = file.path.clone();
-                let selected = app.restore.selected_files.contains(&path);
-                list = list.push(
-                    widget::row::with_capacity(4)
-                        .spacing(10)
-                        .align_y(Alignment::Center)
-                        .push(
-                            widget::Checkbox::new(selected).on_toggle({
-                                let path = path.clone();
-                                move |_| Message::Restore(RestoreMessage::ToggleFile(path.clone()))
-                            }),
-                        )
-                        .push(widget::text::monotext(path).width(Length::Fill))
-                        .push(widget::text::caption(cli::human_size(file.size))),
+            if app.restore.filter.trim().is_empty() {
+                let rows = restore_tree_rows(
+                    &tree.roots,
+                    &app.restore.expanded_dirs,
+                    &app.restore.selected_entries,
+                    false,
+                    0,
                 );
-            }
-            body = body.push(
-                widget::scrollable(list)
-                    .height(Length::Fixed(240.0))
-                    .width(Length::Fill),
-            );
-            if visible.len() > 500 {
-                body = body.push(widget::text::caption(format!(
-                    "Showing the first 500 of {} matching files. Use the filter to narrow the list.",
-                    visible.len()
-                )));
+                body = body.push(
+                    widget::scrollable(rows)
+                        .height(Length::Fixed(260.0))
+                        .width(Length::Fill),
+                );
+            } else {
+                let mut list =
+                    widget::column::with_capacity(matching.len().min(500) + 1).spacing(2);
+                for (path, size) in matching.iter().take(500) {
+                    let path = path.to_string();
+                    let selected_here = app.restore.selected_entries.contains(&path);
+                    let effective =
+                        restore_path_selected(&app.restore.selected_entries, &path);
+                    let locked = effective && !selected_here;
+                    let toggle = if locked {
+                        None
+                    } else {
+                        Some(Message::Restore(RestoreMessage::ToggleEntry(path.clone())))
+                    };
+                    list = list.push(
+                        widget::row::with_capacity(4)
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                            .push(
+                                widget::Checkbox::new(effective).on_toggle_maybe(
+                                    toggle.map(|message| move |_| message.clone()),
+                                ),
+                            )
+                            .push(widget::text::monotext(path).width(Length::Fill))
+                            .push(widget::text::caption(cli::human_size(*size))),
+                    );
+                }
+                body = body.push(
+                    widget::scrollable(list)
+                        .height(Length::Fixed(260.0))
+                        .width(Length::Fill),
+                );
+                if matching.len() > 500 {
+                    body = body.push(widget::text::caption(format!(
+                        "Showing the first 500 of {} matching files. Use the filter to narrow the list.",
+                        matching.len()
+                    )));
+                }
             }
             body = body.push(widget::text::caption(fl!("restore-all-note")));
         }
