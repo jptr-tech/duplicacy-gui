@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod filters;
 mod forms;
+mod history;
 mod i18n;
 mod manage;
 mod restore;

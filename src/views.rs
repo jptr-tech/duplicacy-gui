@@ -6,6 +6,7 @@ use crate::config::{
     Schedule, Store, Task, describe_schedule, format_future, format_local_time, format_relative,
 };
 use crate::fl;
+use crate::history::{RunRecord, RunStatus};
 use crate::manage::ManageMessage;
 use crate::restore::{LoadState, RestoreMessage, RestoreNode};
 use crate::runtime;
@@ -135,6 +136,614 @@ fn badge<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Mes
         .class(cosmic::theme::Container::Secondary)
         .padding([2, 8])
         .into()
+}
+
+#[derive(Clone)]
+struct HomeActivityDay {
+    label: String,
+    success: u32,
+    failed: u32,
+    cancelled: u32,
+}
+
+struct HomeActiveInfo {
+    title: String,
+    status_line: String,
+    progress: Option<f32>,
+    store_id: Option<String>,
+}
+
+struct HomeRunsChart {
+    days: Vec<HomeActivityDay>,
+}
+
+impl<Message> cosmic::widget::canvas::Program<Message, cosmic::Theme, cosmic::Renderer>
+    for HomeRunsChart
+{
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &cosmic::Renderer,
+        theme: &cosmic::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<cosmic::widget::canvas::Geometry<cosmic::Renderer>> {
+        let mut frame = cosmic::widget::canvas::Frame::new(renderer, bounds.size());
+        let width = bounds.width.max(1.0);
+        let height = bounds.height.max(1.0);
+        if self.days.is_empty() {
+            return vec![frame.into_geometry()];
+        }
+        let top = 8.0;
+        let bottom = 8.0;
+        let plot_height = (height - top - bottom).max(1.0);
+        let baseline = height - bottom;
+        let neutral: Color = theme.cosmic().palette.neutral_5.into();
+        let baseline_color: Color = theme.cosmic().palette.neutral_6.into();
+        frame.stroke(
+            &cosmic::widget::canvas::Path::line(
+                Point::new(0.0, baseline),
+                Point::new(width, baseline),
+            ),
+            cosmic::widget::canvas::Stroke::default()
+                .with_color(baseline_color)
+                .with_width(1.0),
+        );
+        let max = self
+            .days
+            .iter()
+            .map(|day| day.success + day.failed + day.cancelled)
+            .max()
+            .unwrap_or(0)
+            .max(1) as f32;
+        let success_color: Color = theme.cosmic().success.base.into();
+        let failed_color: Color = theme.cosmic().destructive.base.into();
+        let slot = width / self.days.len() as f32;
+        let bar_width = (slot * 0.42).clamp(3.0, 18.0);
+        for (index, day) in self.days.iter().enumerate() {
+            let center_x = slot * (index as f32 + 0.5);
+            let total = day.success + day.failed + day.cancelled;
+            if total == 0 {
+                frame.fill(
+                    &cosmic::widget::canvas::Path::circle(
+                        Point::new(center_x, baseline - 2.0),
+                        1.5,
+                    ),
+                    neutral,
+                );
+                continue;
+            }
+            let mut y = baseline;
+            for (count, color) in [
+                (day.success, success_color),
+                (day.failed, failed_color),
+                (day.cancelled, neutral),
+            ] {
+                if count > 0 {
+                    let bar_height =
+                        ((count as f32 / max) * plot_height).max(3.0);
+                    y -= bar_height;
+                    frame.fill_rectangle(
+                        Point::new(center_x - bar_width / 2.0, y),
+                        Size::new(bar_width, bar_height),
+                        color,
+                    );
+                }
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+fn run_status_color(status: RunStatus) -> Color {
+    let theme = cosmic::theme::active();
+    let cosmic = theme.cosmic();
+    let color = match status {
+        RunStatus::Success => cosmic.success.base,
+        RunStatus::Failed => cosmic.destructive.base,
+        RunStatus::Cancelled => cosmic.palette.neutral_5,
+    };
+    color.into()
+}
+
+fn run_status_label(status: RunStatus) -> String {
+    match status {
+        RunStatus::Success => fl!("home-runs-success"),
+        RunStatus::Failed => fl!("home-runs-failed"),
+        RunStatus::Cancelled => fl!("home-runs-cancelled"),
+    }
+}
+
+fn home_activity_days(history: &[RunRecord]) -> Vec<HomeActivityDay> {
+    use chrono::{Duration, Local, TimeZone};
+
+    let today = Local::now().date_naive();
+    let start = today - Duration::days(13);
+    let mut counts: std::collections::BTreeMap<chrono::NaiveDate, (u32, u32, u32)> =
+        std::collections::BTreeMap::new();
+    for run in history {
+        let Some(datetime) = Local.timestamp_opt(run.finished_at, 0).single() else {
+            continue;
+        };
+        let date = datetime.date_naive();
+        if date < start || date > today {
+            continue;
+        }
+        let entry = counts.entry(date).or_default();
+        match run.status {
+            RunStatus::Success => entry.0 += 1,
+            RunStatus::Failed => entry.1 += 1,
+            RunStatus::Cancelled => entry.2 += 1,
+        }
+    }
+    (0..14)
+        .map(|offset| {
+            let date = start + Duration::days(offset);
+            let (success, failed, cancelled) = counts.get(&date).copied().unwrap_or_default();
+            HomeActivityDay {
+                label: date.format("%m/%d").to_string(),
+                success,
+                failed,
+                cancelled,
+            }
+        })
+        .collect()
+}
+
+fn home_base_errors(app: &AppModel, runtime_error: &Option<String>) -> Vec<(String, String)> {
+    let mut errors = Vec::new();
+    for task in &app.config.tasks {
+        if let Some(error) = &task.setup_error {
+            errors.push((
+                format!("Task “{}” setup failed", task.name),
+                error.clone(),
+            ));
+        }
+    }
+    for run in app
+        .history
+        .iter()
+        .rev()
+        .filter(|run| run.status == RunStatus::Failed)
+        .take(4)
+    {
+        errors.push((
+            format!("{} — {}", run.kind, run.title),
+            run.detail.clone(),
+        ));
+    }
+    for store in &app.config.stores {
+        if let Some(LoadState::Error(error)) = app.usage.get(&store.id) {
+            errors.push((format!("Storage usage — {}", store.name), error.clone()));
+        }
+    }
+    if errors.is_empty() {
+        if let Some(error) = runtime_error {
+            errors.push(("Last job".to_string(), error.clone()));
+        }
+    }
+    errors.truncate(5);
+    errors
+}
+
+fn home_stat(label: String, value: String, detail: String) -> Element<'static, Message> {
+    widget::container(
+        widget::column::with_capacity(3)
+            .spacing(2)
+            .width(Length::Fill)
+            .push(widget::text::caption(label))
+            .push(widget::text::title2(value))
+            .push(widget::text::caption(detail)),
+    )
+    .class(cosmic::theme::Container::Secondary)
+    .padding(12)
+    .width(Length::Fill)
+    .into()
+}
+
+fn view_home_store<'a>(
+    app: &'a AppModel,
+    store: &'a Store,
+    active_store_id: Option<&str>,
+) -> Element<'a, Message> {
+    let provider = Provider::from_id(&store.provider);
+    let task_count = app
+        .config
+        .tasks
+        .iter()
+        .filter(|task| task.store_id == store.id)
+        .count();
+    let mut name_row = widget::row::with_capacity(2)
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .push(widget::text::title3(store.name.as_str()));
+    if active_store_id == Some(store.id.as_str()) {
+        name_row = name_row.push(badge(fl!("home-store-running")));
+    }
+    let info = widget::column::with_capacity(3)
+        .spacing(2)
+        .width(Length::Fill)
+        .push(name_row)
+        .push(widget::selectable_text::caption(store.url.as_str()).width(Length::Fill))
+        .push(widget::text::caption(fl!(
+            "home-store-tasks",
+            count = task_count.to_string()
+        )));
+
+    let usage: Element<'a, Message> = match app.usage.get(&store.id) {
+        Some(LoadState::Loaded(usage)) => {
+            let mut detail = fl!(
+                "home-store-chunks",
+                chunks = usage.total_chunks.to_string()
+            );
+            if let Some(updated) = app.usage_updated_at.get(&store.id) {
+                detail.push_str(" · ");
+                detail.push_str(&fl!(
+                    "usage-updated",
+                    when = format_relative(*updated)
+                ));
+            }
+            if app.usage_refreshing.contains(&store.id) {
+                detail.push_str(" · ");
+                detail.push_str(&fl!("home-store-refreshing"));
+            }
+            widget::column::with_capacity(2)
+                .spacing(2)
+                .align_x(Alignment::End)
+                .push(widget::text::title3(cli::human_size(usage.total_chunk_bytes)))
+                .push(widget::text::caption(detail))
+                .into()
+        }
+        Some(LoadState::Error(_)) => widget::text::caption(fl!("home-store-usage-unavailable")).into(),
+        Some(LoadState::Loading) | Some(LoadState::Idle) | None => {
+            widget::text::caption(fl!("home-store-usage-loading")).into()
+        }
+    };
+
+    widget::row::with_capacity(3)
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(
+            widget::icon::from_name(provider_icon(provider))
+                .size(24)
+                .icon(),
+        )
+        .push(info)
+        .push(usage)
+        .into()
+}
+
+fn view_home_run(run: &RunRecord) -> Element<'_, Message> {
+    let color = run_status_color(run.status);
+    let title = restore_short_name(&run.title, 56);
+    let detail = restore_short_name(&run.detail, 96);
+    widget::row::with_capacity(4)
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .push(usage_color_swatch(color))
+        .push(
+            widget::column::with_capacity(2)
+                .spacing(1)
+                .width(Length::Fill)
+                .push(widget::text::body(title))
+                .push(widget::text::caption(detail)),
+        )
+        .push(
+            widget::column::with_capacity(2)
+                .spacing(1)
+                .align_x(Alignment::End)
+                .push(widget::text::caption(run_status_label(run.status)))
+                .push(widget::text::caption(format!(
+                    "{} · {}",
+                    run.kind,
+                    format_relative(run.finished_at)
+                ))),
+        )
+        .into()
+}
+
+pub fn view_home(app: &AppModel) -> Element<'_, Message> {
+    let (active_info, queued, runtime_error) = {
+        let runtime = lock_runtime(app);
+        let active = runtime.active.as_ref().map(|active| HomeActiveInfo {
+            title: active.title.clone(),
+            status_line: active.status_line.clone(),
+            progress: active.progress,
+            store_id: active.store_id.clone(),
+        });
+        (
+            active,
+            runtime.queue.len(),
+            runtime.last_error.clone(),
+        )
+    };
+    let errors = home_base_errors(app, &runtime_error);
+    let total_used: u64 = app
+        .config
+        .stores
+        .iter()
+        .filter_map(|store| match app.usage.get(&store.id) {
+            Some(LoadState::Loaded(usage)) => Some(usage.total_chunk_bytes),
+            _ => None,
+        })
+        .sum();
+    let cached_stores = app
+        .config
+        .stores
+        .iter()
+        .filter(|store| matches!(app.usage.get(&store.id), Some(LoadState::Loaded(_))))
+        .count();
+    let ready_tasks = app
+        .config
+        .tasks
+        .iter()
+        .filter(|task| !task.init_pending && task.setup_error.is_none())
+        .count();
+    let next_run = app
+        .config
+        .schedules
+        .iter()
+        .filter(|schedule| schedule.enabled)
+        .filter_map(|schedule| schedule.next_run)
+        .min();
+
+    let mut content = widget::column::with_capacity(10).spacing(16);
+    content = content.push(page_header(
+        fl!("home-title"),
+        fl!("home-caption"),
+        Some(
+            widget::button::standard(fl!("usage-refresh"))
+                .on_press(Message::RefreshUsage)
+                .into(),
+        ),
+    ));
+
+    let (status_icon, status_title, status_caption) = if let Some(active) = &active_info {
+        (
+            "media-playback-start-symbolic",
+            fl!("home-status-running"),
+            format!("{} — {}", active.title, active.status_line),
+        )
+    } else if !errors.is_empty() {
+        (
+            "dialog-warning-symbolic",
+            fl!("home-status-attention"),
+            fl!("home-status-attention-caption", count = errors.len().to_string()),
+        )
+    } else if app.config.stores.is_empty() {
+        (
+            "go-home-symbolic",
+            fl!("home-status-setup"),
+            fl!("home-status-setup-caption"),
+        )
+    } else {
+        let caption = if let Some(next) = next_run {
+            format!(
+                "{} {} ({})",
+                fl!("home-status-next-run"),
+                format_local_time(next),
+                format_future(next)
+            )
+        } else {
+            fl!("home-status-caught-up-caption")
+        };
+        (
+            "emblem-ok-symbolic",
+            fl!("home-status-caught-up"),
+            caption,
+        )
+    };
+
+    let mut hero = widget::column::with_capacity(6).spacing(12);
+    let mut status_row = widget::row::with_capacity(4)
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .push(widget::icon::from_name(status_icon).size(32).icon())
+        .push(
+            widget::column::with_capacity(2)
+                .spacing(2)
+                .width(Length::Fill)
+                .push(widget::text::title2(status_title))
+                .push(widget::text::body(status_caption)),
+        );
+    if active_info.is_some() && queued > 0 {
+        status_row = status_row.push(widget::text::caption(format!(
+            "{queued} {}",
+            fl!("home-queued")
+        )));
+    }
+    hero = hero.push(status_row);
+    if let Some(active) = &active_info {
+        let bar: Element<_> = match active.progress {
+            Some(progress) => widget::determinate_linear(progress).width(Length::Fill).into(),
+            None => widget::indeterminate_linear().width(Length::Fill).into(),
+        };
+        hero = hero.push(bar);
+    }
+    let used_value = if cached_stores > 0 {
+        cli::human_size(total_used)
+    } else {
+        "—".to_string()
+    };
+    hero = hero.push(
+        widget::row::with_capacity(4)
+            .spacing(10)
+            .width(Length::Fill)
+            .push(home_stat(
+                fl!("home-stat-stores"),
+                app.config.stores.len().to_string(),
+                fl!("home-stat-stores-detail"),
+            ))
+            .push(home_stat(
+                fl!("home-stat-tasks"),
+                app.config.tasks.len().to_string(),
+                fl!(
+                    "home-stat-tasks-detail",
+                    ready = ready_tasks.to_string()
+                ),
+            ))
+            .push(home_stat(
+                fl!("home-stat-used"),
+                used_value,
+                fl!(
+                    "home-stat-used-detail",
+                    count = cached_stores.to_string()
+                ),
+            ))
+            .push({
+                let (value, detail) = if let Some(next) = next_run {
+                    let formatted = format_local_time(next);
+                    let mut parts = formatted.split_whitespace();
+                    let date = parts.next().unwrap_or_default().to_string();
+                    let time = parts.next().unwrap_or_default().to_string();
+                    (
+                        time,
+                        format!("{date} · {}", format_future(next)),
+                    )
+                } else {
+                    (
+                        fl!("home-stat-next-none"),
+                        fl!("home-stat-next-detail-none"),
+                    )
+                };
+                home_stat(fl!("home-stat-next"), value, detail)
+            }),
+    );
+    content = content.push(card(hero));
+
+    if !errors.is_empty() {
+        let mut errors_col = widget::column::with_capacity(errors.len() * 2 + 1)
+            .spacing(8)
+            .push(widget::text::title3(fl!("home-errors-title")));
+        for (title, detail) in &errors {
+            errors_col = errors_col
+                .push(widget::text::body(title.clone()))
+                .push(error_box(detail.clone()));
+        }
+        content = content.push(card(errors_col));
+    }
+
+    let mut stores_col = widget::column::with_capacity(app.config.stores.len() * 2 + 1)
+        .spacing(10)
+        .push(
+            widget::row::with_capacity(3)
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .push(
+                    widget::text::title3(fl!("home-stores-title"))
+                        .width(Length::Fill),
+                )
+                .push(widget::text::caption(fl!("home-stores-caption")))
+                .push(
+                    widget::button::text(fl!("home-open-stores"))
+                        .on_press(Message::OpenPage(crate::app::Page::Stores)),
+                ),
+        );
+    if app.config.stores.is_empty() {
+        stores_col = stores_col.push(widget::text::caption(fl!("home-no-stores")));
+    } else {
+        let active_store_id = active_info
+            .as_ref()
+            .and_then(|active| active.store_id.as_deref());
+        for (index, store) in app.config.stores.iter().enumerate() {
+            if index > 0 {
+                stores_col = stores_col.push(widget::divider::horizontal::light());
+            }
+            stores_col = stores_col.push(view_home_store(app, store, active_store_id));
+        }
+    }
+    content = content.push(card(stores_col));
+
+    let days = home_activity_days(&app.history);
+    let runs_14: u32 = days
+        .iter()
+        .map(|day| day.success + day.failed + day.cancelled)
+        .sum();
+    let failed_14: u32 = days.iter().map(|day| day.failed).sum();
+    let recent_summary: Element<'_, Message> = if runs_14 > 0 {
+        widget::text::caption(fl!(
+            "home-recent-summary",
+            runs = runs_14.to_string(),
+            failed = failed_14.to_string()
+        ))
+        .into()
+    } else {
+        widget::space::horizontal().into()
+    };
+    let mut runs_col = widget::column::with_capacity(8).spacing(10).push(
+        widget::row::with_capacity(4)
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .push(
+                widget::text::title3(fl!("home-recent-title"))
+                    .width(Length::Fill),
+            )
+            .push(widget::text::caption(fl!("home-recent-caption")))
+            .push(recent_summary)
+            .push(
+                widget::button::text(fl!("activity-title")).on_press(
+                    Message::ToggleContextPage(crate::app::ContextPage::Activity),
+                ),
+            ),
+    );
+    if app.history.is_empty() {
+        runs_col = runs_col.push(widget::text::caption(fl!("home-recent-empty")));
+    } else {
+        runs_col = runs_col.push(
+            widget::Canvas::new(HomeRunsChart { days: days.clone() })
+                .width(Length::Fill)
+                .height(Length::Fixed(140.0)),
+        );
+        let mut labels = widget::row::with_capacity(days.len()).width(Length::Fill);
+        for day in &days {
+            labels = labels.push(
+                widget::text::caption(day.label.clone())
+                    .width(Length::FillPortion(1))
+                    .align_x(Alignment::Center),
+            );
+        }
+        runs_col = runs_col.push(labels);
+        runs_col = runs_col.push(
+            widget::row::with_capacity(6)
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .push(
+                    widget::row::with_capacity(2)
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .push(usage_color_swatch(run_status_color(RunStatus::Success)))
+                        .push(widget::text::caption(fl!("home-runs-success"))),
+                )
+                .push(
+                    widget::row::with_capacity(2)
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .push(usage_color_swatch(run_status_color(RunStatus::Failed)))
+                        .push(widget::text::caption(fl!("home-runs-failed"))),
+                )
+                .push(
+                    widget::row::with_capacity(2)
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                        .push(usage_color_swatch(run_status_color(RunStatus::Cancelled)))
+                        .push(widget::text::caption(fl!("home-runs-cancelled"))),
+                ),
+        );
+        runs_col = runs_col.push(widget::divider::horizontal::light());
+        for (index, run) in app.history.iter().rev().take(8).enumerate() {
+            if index > 0 {
+                runs_col = runs_col.push(widget::divider::horizontal::light());
+            }
+            runs_col = runs_col.push(view_home_run(run));
+        }
+    }
+    content = content.push(card(runs_col));
+
+    content.into()
 }
 
 pub fn view_stores(app: &AppModel) -> Element<'_, Message> {

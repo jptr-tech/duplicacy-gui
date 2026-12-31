@@ -10,6 +10,7 @@ use crate::config::{
 use crate::fl;
 use crate::filters;
 use crate::forms::{self, ScheduleForm, ScheduleFormMessage, TaskForm, TaskFormMessage};
+use crate::history::{self, RunRecord, RunStatus};
 use crate::manage::{ManageMessage, StoreManageState};
 use crate::restore::{LoadState, RestoreMessage, RestoreState, RestoreTree};
 use crate::runtime::{self, JobKind, JobOutcome, LogKind, QueuedJob, Runtime};
@@ -51,6 +52,7 @@ impl cosmic::app::CosmicFlags for Flags {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
+    Home,
     Stores,
     Tasks,
     Schedules,
@@ -61,16 +63,18 @@ pub enum Page {
 impl Page {
     const fn position(self) -> u16 {
         match self {
-            Page::Stores => 0,
-            Page::Tasks => 1,
-            Page::Schedules => 2,
-            Page::Restore => 3,
-            Page::Settings => 4,
+            Page::Home => 0,
+            Page::Stores => 1,
+            Page::Tasks => 2,
+            Page::Schedules => 3,
+            Page::Restore => 4,
+            Page::Settings => 5,
         }
     }
 
     const fn title(self) -> &'static str {
         match self {
+            Page::Home => "Home",
             Page::Stores => "Stores",
             Page::Tasks => "Tasks",
             Page::Schedules => "Schedules",
@@ -197,6 +201,7 @@ pub enum Message {
     OpenPath(String),
     OpenActivityLog,
     ToggleContextPage(ContextPage),
+    OpenPage(Page),
     CloseContext,
     CloseToast(widget::ToastId),
     // Welcome
@@ -353,6 +358,7 @@ pub struct AppModel {
     prune_keep: String,
     prune_error: Option<String>,
     pub(crate) restore: RestoreState,
+    pub(crate) history: Vec<RunRecord>,
     pub(crate) usage: BTreeMap<String, LoadState<StoreUsage>>,
     pub(crate) usage_updated_at: BTreeMap<String, i64>,
     pub(crate) usage_refreshing: BTreeSet<String>,
@@ -403,6 +409,10 @@ impl cosmic::Application for AppModel {
 
         let mut nav = nav_bar::Model::default();
         nav.insert()
+            .text(fl!("nav-home"))
+            .data::<Page>(Page::Home)
+            .icon(icon::from_name("go-home-symbolic"));
+        nav.insert()
             .text(fl!("nav-stores"))
             .data::<Page>(Page::Stores)
             .icon(icon::from_name("drive-harddisk-symbolic"));
@@ -425,7 +435,7 @@ impl cosmic::Application for AppModel {
         let initial_page = if config.stores.is_empty() {
             Page::Stores
         } else {
-            Page::Tasks
+            Page::Home
         };
         nav.activate_position(initial_page.position());
 
@@ -462,6 +472,7 @@ impl cosmic::Application for AppModel {
             prune_keep: "30:365, 7:30, 1:1".to_string(),
             prune_error: None,
             restore: RestoreState::default(),
+            history: history::load_history(),
             usage: BTreeMap::new(),
             usage_updated_at: BTreeMap::new(),
             usage_refreshing: BTreeSet::new(),
@@ -544,7 +555,7 @@ impl cosmic::Application for AppModel {
                 tasks.push(self.load_store_backups(store_id));
             }
         }
-        if page == Some(Page::Stores) && !self.welcome.active {
+        if matches!(page, Some(Page::Stores) | Some(Page::Home)) && !self.welcome.active {
             tasks.push(self.refresh_usage_if_stale());
         }
         Task::batch(tasks)
@@ -823,8 +834,9 @@ impl cosmic::Application for AppModel {
             .nav
             .active_data::<Page>()
             .copied()
-            .unwrap_or(Page::Tasks);
+            .unwrap_or(Page::Home);
         let content: Element<_> = match page {
+            Page::Home => views::view_home(self),
             Page::Stores => views::view_stores(self),
             Page::Tasks => views::view_tasks(self),
             Page::Schedules => views::view_schedules(self),
@@ -925,6 +937,15 @@ impl cosmic::Application for AppModel {
                     self.set_show_context(true);
                 }
                 Task::none()
+            }
+            Message::OpenPage(page) => {
+                self.nav.activate_position(page.position());
+                let title = self.update_title();
+                let mut tasks = vec![title];
+                if matches!(page, Page::Stores | Page::Home) && !self.welcome.active {
+                    tasks.push(self.refresh_usage_if_stale());
+                }
+                Task::batch(tasks)
             }
             Message::CloseContext => {
                 self.set_show_context(false);
@@ -1732,10 +1753,10 @@ impl AppModel {
                 self.config.settings.start_at_login = want_autostart;
                 self.config.onboarded = true;
                 self.welcome.active = false;
-                let page = if self.config.tasks.is_empty() {
+                let page = if self.config.stores.is_empty() {
                     Page::Stores
                 } else {
-                    Page::Tasks
+                    Page::Home
                 };
                 self.nav.activate_position(page.position());
                 let save = self.save_config_toast();
@@ -1744,7 +1765,7 @@ impl AppModel {
                     Message::StartAtLoginApplied(autostart::apply(want_autostart).await)
                 });
                 let mut tasks = vec![save, title, apply];
-                if page == Page::Stores {
+                if matches!(page, Page::Stores | Page::Home) {
                     tasks.push(self.refresh_usage_if_stale());
                 }
                 return Task::batch(tasks);
@@ -4102,6 +4123,43 @@ impl AppModel {
                     self.notify("Restore failed", &message);
                 }
             }
+        }
+
+        let run_status = if outcome.cancelled {
+            RunStatus::Cancelled
+        } else if outcome.success {
+            RunStatus::Success
+        } else {
+            RunStatus::Failed
+        };
+        let run_kind = match outcome.job.kind {
+            JobKind::Backup => "Backup",
+            JobKind::InitTask => "Setup",
+            JobKind::Prune { .. } => "Prune",
+            JobKind::DeleteBackup { .. } => "Delete",
+            JobKind::Check => "Check",
+            JobKind::Restore => "Restore",
+        };
+        let run_detail = if outcome.cancelled {
+            "Cancelled by user".to_string()
+        } else {
+            let line = tail_text(&detail, 1);
+            line.chars().take(200).collect()
+        };
+        let record = RunRecord {
+            finished_at: outcome.finished_at,
+            title: outcome.job.title.clone(),
+            kind: run_kind.to_string(),
+            status: run_status,
+            detail: run_detail,
+        };
+        history::push_run(&mut self.history, record);
+        if let Err(error) = history::save_history(&self.history) {
+            runtime::log_line(
+                &self.runtime,
+                LogKind::Error,
+                format!("Could not save run history: {error}"),
+            );
         }
 
         if matches!(
