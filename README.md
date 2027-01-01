@@ -2,6 +2,8 @@
 
 <p align="center">
   <img src="resources/icons/hicolor/scalable/apps/tech.jptr.duplicacy-gui.svg" width="30%" alt="logo" />
+</p>
+<p align="center">
   <img src="resources/screenshot1.png" width="49%" alt="Stores view with storage usage chart" />
   <img src="resources/screenshot2.png" width="49%" alt="Tasks view" />
 </p>
