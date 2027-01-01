@@ -7,6 +7,7 @@
 use crate::config::APP_ID;
 
 const BINARY: &str = "duplicacy-gui";
+#[cfg(target_os = "linux")]
 pub const BACKGROUND_ARG: &str = "--background";
 
 pub async fn apply(start_at_login: bool) -> Result<(), String> {
@@ -108,6 +109,26 @@ fn autostart_file(start_at_login: bool) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "macos")]
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(target_os = "macos")]
+fn current_uid() -> Option<String> {
+    let output = std::process::Command::new("id").arg("-u").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let uid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!uid.is_empty()).then_some(uid)
+}
+
+#[cfg(target_os = "macos")]
 fn launch_agent(start_at_login: bool) -> std::io::Result<()> {
     let home = dirs::home_dir().ok_or_else(|| std::io::Error::other("no home directory"))?;
     let path = home
@@ -115,20 +136,47 @@ fn launch_agent(start_at_login: bool) -> std::io::Result<()> {
         .join("LaunchAgents")
         .join(format!("{APP_ID}.plist"));
     if !start_at_login {
+        if let Some(uid) = current_uid() {
+            let _ = std::process::Command::new("launchctl")
+                .args(["bootout", &format!("gui/{uid}/{APP_ID}")])
+                .output();
+        }
         return match std::fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),
         };
     }
     let executable = std::env::current_exe()?;
-    let exec = executable.to_string_lossy().replace('&', "&amp;");
+    let exec = xml_escape(&executable.to_string_lossy());
     let plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{APP_ID}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{exec}</string>\n    <string>{BACKGROUND_ARG}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>{APP_ID}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{exec}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
     );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, plist)
+    std::fs::write(&path, plist)?;
+    if let Some(uid) = current_uid() {
+        let domain = format!("gui/{uid}");
+        let path_string = path.to_string_lossy().to_string();
+        let _ = std::process::Command::new("launchctl")
+            .args(["bootout", &format!("{domain}/{APP_ID}")])
+            .output();
+        let status = std::process::Command::new("launchctl")
+            .args(["bootstrap", &domain, &path_string])
+            .output()?;
+        if !status.status.success() {
+            let output = std::process::Command::new("launchctl")
+                .args(["load", "-w", &path_string])
+                .output()?;
+            if !output.status.success() {
+                return Err(std::io::Error::other(format!(
+                    "Could not load launch agent: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
