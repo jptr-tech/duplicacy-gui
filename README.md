@@ -10,7 +10,7 @@
 
 A lovely, modern, COSMIC desktop front-end for the [Duplicacy](https://duplicacy.com/) backup CLI.
 
-> Duplicacy GUI is a transparent wrapper around the real `duplicacy` binary.
+> Duplicacy GUI is a transparent wrapper around the official `duplicacy` binary. It is a 3rd party app not developed by gchen, but with his approval.
 
 ## Purpose
 `duplicacy` is an incredible piece of software, and I wanted to make a super
