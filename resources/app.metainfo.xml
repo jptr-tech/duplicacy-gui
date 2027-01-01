@@ -48,4 +48,11 @@
     <keyword>duplicacy</keyword>
   </keywords>
   <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.1.1" date="2027-01-01">
+      <description>
+        <p>Windows and macOS compatibility fixes, release automation, and polish.</p>
+      </description>
+    </release>
+  </releases>
 </component>

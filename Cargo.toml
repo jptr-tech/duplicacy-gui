@@ -1,6 +1,6 @@
 [package]
 name = "duplicacy-gui"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "A calm, modern COSMIC GUI wrapper for the Duplicacy backup CLI"

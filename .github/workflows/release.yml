@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  flatpak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate Flatpak cargo sources
+        run: |
+          python3 -m pip install --user aiohttp tomlkit
+          curl -fsSL https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py -o /tmp/flatpak-cargo-generator.py
+          python3 /tmp/flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
+      - name: Build Flatpak bundle
+        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: duplicacy-gui.flatpak
+          manifest-path: flatpak/tech.jptr.duplicacy-gui.json
+          cache-key: flatpak-${{ hashFiles('Cargo.lock', 'flatpak/tech.jptr.duplicacy-gui.json') }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-bundle
+          path: duplicacy-gui.flatpak
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Windows release binary
+        run: cargo build --release --locked
+      - name: Stage binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\duplicacy-gui.exe dist\duplicacy-gui-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-binary
+          path: dist/duplicacy-gui-windows-x64.exe
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build macOS release binary
+        run: cargo build --release --locked
+      - name: Stage binary
+        run: |
+          mkdir -p dist
+          arch="$(uname -m)"
+          cp target/release/duplicacy-gui "dist/duplicacy-gui-macos-${arch}"
+          tar -czf "dist/duplicacy-gui-macos-${arch}.tar.gz" -C dist "duplicacy-gui-macos-${arch}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-binary
+          path: dist/duplicacy-gui-macos-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [flatpak, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate release notes from conventional commits
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          try:
+              previous = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+                  text=True,
+                  stderr=subprocess.DEVNULL,
+              ).strip()
+              revision = f"{previous}..{tag}"
+          except subprocess.CalledProcessError:
+              revision = tag
+
+          subjects = subprocess.check_output(
+              ["git", "log", revision, "--pretty=format:%s"],
+              text=True,
+          ).splitlines()
+
+          groups = {
+              "feat": "Features",
+              "fix": "Fixes",
+              "perf": "Performance",
+              "refactor": "Refactoring",
+              "docs": "Documentation",
+              "ci": "CI",
+              "build": "Build",
+              "chore": "Chores",
+              "test": "Tests",
+              "style": "Style",
+              "revert": "Reverts",
+          }
+          buckets = {key: [] for key in groups}
+          other = []
+          for subject in subjects:
+              match = re.match(r"^(\w+)(?:\([^)]*\))?!?:\s*(.+)$", subject)
+              if match and match.group(1) in groups:
+                  buckets[match.group(1)].append(match.group(2))
+              else:
+                  other.append(subject)
+
+          lines = [f"## What's changed in {tag}", ""]
+          for key, title in groups.items():
+              if buckets[key]:
+                  lines.append(f"### {title}")
+                  lines.extend(f"- {item}" for item in buckets[key])
+                  lines.append("")
+          if other:
+              lines.append("### Other")
+              lines.extend(f"- {item}" for item in other)
+              lines.append("")
+
+          with open("release-notes.md", "w") as handle:
+              handle.write("\n".join(lines))
+          PY
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body_path: release-notes.md
+          files: release-assets/*
+          fail_on_unmatched_files: true
