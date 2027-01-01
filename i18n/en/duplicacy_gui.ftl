@@ -360,3 +360,4 @@ home-recent-empty = No runs yet. Backups, checks, prunes, and restores will show
 home-runs-success = Success
 home-runs-failed = Failed
 home-runs-cancelled = Cancelled
+cli-download-busy = Wait for the running job to finish before updating the Duplicacy CLI.

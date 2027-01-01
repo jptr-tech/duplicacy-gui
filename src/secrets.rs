@@ -48,6 +48,19 @@ impl Secrets {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
+        #[cfg(windows)]
+        {
+            if let Ok(user) = std::env::var("USERNAME") {
+                if !user.trim().is_empty() {
+                    let _ = std::process::Command::new("icacls")
+                        .arg(&path)
+                        .arg("/inheritance:r")
+                        .arg("/grant:r")
+                        .arg(format!("{user}:F"))
+                        .output();
+                }
+            }
+        }
         Ok(())
     }
 

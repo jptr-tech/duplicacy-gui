@@ -36,6 +36,8 @@ features = ["about", "multi-window", "tokio", "winit", "wgpu"]
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.12", default-features = false, features = ["tokio"] }
 ksni = "0.3"
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
 notify-rust = "4"
 
 [target.'cfg(target_os = "linux")'.dependencies.libcosmic]

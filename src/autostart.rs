@@ -136,7 +136,7 @@ fn windows_startup(start_at_login: bool) -> Result<(), String> {
     let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     if start_at_login {
         let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-        let value = format!("\"{}\" {BACKGROUND_ARG}", executable.display());
+        let value = format!("\"{}\"", executable.display());
         let output = std::process::Command::new("reg")
             .args(["add", key, "/v", "DuplicacyGui", "/t", "REG_SZ", "/d", &value, "/f"])
             .output()

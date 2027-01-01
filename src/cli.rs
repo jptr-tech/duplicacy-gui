@@ -12,6 +12,10 @@ use tokio::sync::mpsc::UnboundedSender;
 
 pub const RELEASES_API: &str = "https://api.github.com/repos/gilbertchen/duplicacy/releases/latest";
 
+/// Internal marker used by queued cleanup jobs that remove an empty local
+/// backup-target directory without spawning a platform shell.
+pub const REMOVE_LOCAL_DIR_PROGRAM: &str = "__duplicacy_gui_remove_local_dir__";
+
 pub fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -271,7 +275,12 @@ pub async fn download_and_install(asset: &ReleaseAsset) -> Result<PathBuf, Strin
             .map_err(|e| format!("Could not make the download executable: {e}"))?;
     }
     if destination.exists() {
-        let _ = std::fs::remove_file(&destination);
+        std::fs::remove_file(&destination).map_err(|e| {
+            format!(
+                "Could not replace {} (is the Duplicacy CLI still running?): {e}",
+                destination.display()
+            )
+        })?;
     }
     std::fs::rename(&temp, &destination)
         .map_err(|e| format!("Could not install download: {e}"))?;
@@ -304,6 +313,10 @@ impl std::fmt::Debug for CliCommand {
 
 impl CliCommand {
     pub fn display(&self) -> String {
+        if self.program.as_os_str() == REMOVE_LOCAL_DIR_PROGRAM {
+            let target = self.args.first().map(String::as_str).unwrap_or_default();
+            return format!("rmdir \"{target}\"");
+        }
         let program = self
             .program
             .file_name()

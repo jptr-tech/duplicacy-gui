@@ -529,7 +529,7 @@ impl cosmic::Application for AppModel {
         } else {
             Task::none()
         };
-        let open = if flags.background {
+        let open = if flags.background && cfg!(target_os = "linux") {
             Task::none()
         } else {
             app.open_window()
@@ -1424,7 +1424,7 @@ impl AppModel {
         if !self.config.settings.notifications {
             return;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
         {
             let _ = notify_rust::Notification::new()
                 .summary(title)
@@ -1433,7 +1433,7 @@ impl AppModel {
                 .appname("Duplicacy GUI")
                 .show();
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
         {
             let _ = (title, body);
         }
@@ -1530,6 +1530,16 @@ impl AppModel {
     fn download_cli(&mut self) -> Task<Message> {
         if self.cli_downloading {
             return Task::none();
+        }
+        #[cfg(windows)]
+        {
+            let busy = {
+                let runtime = self.lock_runtime();
+                runtime.active.is_some() || !runtime.queue.is_empty()
+            };
+            if busy {
+                return self.toast(fl!("cli-download-busy"));
+            }
         }
         self.cli_downloading = true;
         self.cli_download_error = None;
@@ -4913,20 +4923,9 @@ fn local_remove_target_command(root: &Path, snapshot_id: &str) -> Result<CliComm
     let data_dir = cli::app_data_dir();
     std::fs::create_dir_all(&data_dir)
         .map_err(|error| format!("Could not create {}: {error}", data_dir.display()))?;
-    let target = target.display().to_string();
-    #[cfg(windows)]
-    let (program, args) = (
-        PathBuf::from("cmd"),
-        vec!["/C".to_string(), "rmdir".to_string(), target],
-    );
-    #[cfg(not(windows))]
-    let (program, args) = (
-        PathBuf::from("rmdir"),
-        vec!["--".to_string(), target],
-    );
     Ok(CliCommand {
-        program,
-        args,
+        program: PathBuf::from(cli::REMOVE_LOCAL_DIR_PROGRAM),
+        args: vec![target.display().to_string()],
         cwd: data_dir,
         env: Vec::new(),
     })

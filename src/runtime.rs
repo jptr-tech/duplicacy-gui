@@ -293,28 +293,59 @@ pub async fn run_job(
     }
     log_line(&rt, LogKind::Info, format!("  in: {}", cmd.cwd.display()));
 
-    let rt_for_line = rt.clone();
     let omitted = Arc::new(AtomicUsize::new(0));
-    let omitted_for_line = omitted.clone();
-    let result = cli::run_streaming_cancellable(cmd, move |line| {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            if let Ok(mut runtime) = rt_for_line.lock() {
-                if let Some(active) = runtime.active.as_mut() {
-                    active.status_line = trimmed.to_string();
-                    if let Some(progress) = parse_progress(trimmed) {
-                        active.progress = Some(progress);
+    let result = if cmd.program.as_os_str() == cli::REMOVE_LOCAL_DIR_PROGRAM {
+        let target = PathBuf::from(cmd.args.first().cloned().unwrap_or_default());
+        let outcome = match std::fs::remove_dir(&target) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        let (success, line) = match outcome {
+            Ok(()) => (
+                true,
+                format!("Removed backup target directory {}", target.display()),
+            ),
+            Err(error) => (
+                false,
+                format!("Could not remove {}: {error}", target.display()),
+            ),
+        };
+        if let Ok(mut runtime) = rt.lock() {
+            if let Some(active) = runtime.active.as_mut() {
+                active.status_line = line.clone();
+            }
+        }
+        log_line(&rt, LogKind::Output, line.clone());
+        CliRunResult {
+            exit_code: Some(if success { 0 } else { 1 }),
+            success,
+            cancelled: false,
+            lines: vec![line],
+        }
+    } else {
+        let rt_for_line = rt.clone();
+        let omitted_for_line = omitted.clone();
+        cli::run_streaming_cancellable(cmd, move |line| {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if let Ok(mut runtime) = rt_for_line.lock() {
+                    if let Some(active) = runtime.active.as_mut() {
+                        active.status_line = trimmed.to_string();
+                        if let Some(progress) = parse_progress(trimmed) {
+                            active.progress = Some(progress);
+                        }
                     }
                 }
             }
-        }
-        if is_verbose_output(line) {
-            omitted_for_line.fetch_add(1, Ordering::Relaxed);
-        } else {
-            log_line(&rt_for_line, LogKind::Output, line);
-        }
-    }, Some(cancel))
-    .await;
+            if is_verbose_output(line) {
+                omitted_for_line.fetch_add(1, Ordering::Relaxed);
+            } else {
+                log_line(&rt_for_line, LogKind::Output, line);
+            }
+        }, Some(cancel))
+        .await
+    };
 
     let omitted = omitted.load(Ordering::Relaxed);
     if omitted > 0 {
