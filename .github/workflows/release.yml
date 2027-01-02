@@ -13,22 +13,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Flatpak build tools
+      - name: Install Flatpak build tools and runtimes
         run: |
           sudo apt-get update
           sudo apt-get install -y flatpak flatpak-builder ccache
-          sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y --noninteractive flathub \
+            org.freedesktop.Platform//25.08 \
+            org.freedesktop.Sdk//25.08 \
+            org.freedesktop.Sdk.Extension.rust-stable//25.08 \
+            com.system76.Cosmic.BaseApp//stable
       - name: Generate Flatpak cargo sources
         run: |
           python3 -m pip install --user aiohttp tomlkit
           curl -fsSL https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py -o /tmp/flatpak-cargo-generator.py
           python3 /tmp/flatpak-cargo-generator.py Cargo.lock -o flatpak/cargo-sources.json
       - name: Build Flatpak bundle
-        uses: flatpak/flatpak-github-actions/flatpak-builder@v6
-        with:
-          bundle: duplicacy-gui.flatpak
-          manifest-path: flatpak/tech.jptr.duplicacy-gui.json
-          cache-key: flatpak-${{ hashFiles('Cargo.lock', 'flatpak/tech.jptr.duplicacy-gui.json') }}
+        run: |
+          flatpak-builder --user --repo=flatpak-repo --force-clean \
+            --disable-rofiles-fuse --arch=x86_64 --ccache \
+            --state-dir .flatpak-builder flatpak-build \
+            flatpak/tech.jptr.duplicacy-gui.json
+          flatpak build-bundle flatpak-repo duplicacy-gui.flatpak tech.jptr.duplicacy-gui
       - uses: actions/upload-artifact@v4
         with:
           name: flatpak-bundle
